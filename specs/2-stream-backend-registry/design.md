@@ -76,6 +76,20 @@ def create_default_registry() -> StreamBackendRegistry:
     return rtnval
 ```
 
+### Capture Ids and URI Validation
+
+```python
+def validate_uri(self, uri: str) -> None: ...                      # scheme check only
+def create_backend(self, uri: str, *, capture_id: Optional[str] = None): ...
+
+def _create_file_backend(parsed, capture_id=None) -> FileStreamBackend    # sibling <capture_id>.bin
+def _create_tcp_backend(parsed, capture_id=None) -> TcpStreamBackend      # identity=get_stream_identity()
+def _create_unix_backend(parsed, capture_id=None) -> UnixStreamBackend    # identity=get_stream_identity()
+```
+
+A custom factory registered with `register()` keeps working unchanged as long as it is only used without a
+capture id; to accept capture ids it takes the `capture_id` keyword.
+
 ### Design Rationale
 
 - `urllib.parse.urlparse` handles URI parsing, keeping the registry code simple.

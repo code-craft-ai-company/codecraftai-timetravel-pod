@@ -66,6 +66,19 @@ def set_gateway_active(active: bool) -> None:
     _gateway_active = active
 ```
 
+### Context-Variable Storage
+
+```python
+_tracing_state: ContextVar[Optional[TracingState]] = ContextVar("ccai_timetravel_tracing_state", default=None)
+
+def get_tracing_state() -> TracingState: ...           # create + bind on first access
+def peek_tracing_state() -> Optional[TracingState]: ... # no creation
+def set_tracing_state(state: Optional[TracingState]) -> None: ...
+```
+
+A `ContextVar` behaves like `threading.local` for plain threads (each thread starts with an empty context)
+and additionally isolates asyncio tasks, which copy the creating context.
+
 ### Design Rationale
 
 - `threading.local()` is used because it is the standard Python mechanism for

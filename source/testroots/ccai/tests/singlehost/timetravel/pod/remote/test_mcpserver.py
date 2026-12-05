@@ -39,7 +39,8 @@ def _teardown() -> None:
 async def _call_tool(server: McpServer, name: str, arguments: dict) -> object:
     """
         Invokes the named MCP tool on the supplied server with the supplied
-        arguments and returns the resulting content.
+        arguments and returns the resulting content.  The server's auth token,
+        required on every tool call, is added to the arguments.
 
         :param server: The :class:`McpServer` instance to invoke the tool on.
         :param name: The name of the tool to invoke.
@@ -48,6 +49,8 @@ async def _call_tool(server: McpServer, name: str, arguments: dict) -> object:
         :returns: The content from the tool call result.
     """
     import mcp.types as types
+    arguments = dict(arguments)
+    arguments["auth_token"] = server.auth_token
     handler = server._server.request_handlers[types.CallToolRequest]
     req = types.CallToolRequest(
         method="tools/call",

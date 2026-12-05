@@ -51,6 +51,23 @@ provided at construction time.
 The trace hook SHALL minimize per-event overhead by performing configuration checks using simple boolean tests
 rather than method calls or dictionary lookups.
 
+### REQ-1.1.10 Per-context dispatch and restoring the previous tracer (MYT-880)
+`install()` SHALL bind the hook manager to the current context (a `ContextVar`) and ensure the per-thread
+dispatcher `_dispatch_trace` is installed with `sys.settrace`; the dispatcher hands each new frame to the
+hook manager bound to the context that is running, so asyncio tasks interleaved on one thread are traced by
+their own portal only. The first `install()` on a thread SHALL save the trace function that was active
+(`sys.gettrace()`, for example a debugger or coverage tool); when the last hook manager on that thread is
+uninstalled, `uninstall()` SHALL restore the saved trace function instead of calling `sys.settrace(None)`.
+Each `uninstall()` restores the hook manager that was bound before its `install()`.
+
+### REQ-1.1.11 The pod's own frames are not traced (MYT-135)
+The trace hook SHALL NOT trace frames whose filename lies in the pod's own package directory
+(`POD_SOURCE_PREFIX`), so recording never records or re-enters itself.
+
+### REQ-1.1.12 Data-only values
+Values captured by the hook are converted to trace values (F1.3 REQ-1.3.5) when they are serialized; the hook
+SHALL NOT raise into the traced application because a value cannot be encoded.
+
 ## Acceptance Criteria
 
 - AC-1: Installing the hook and running code produces `CallEvent` and `ReturnEvent` objects.

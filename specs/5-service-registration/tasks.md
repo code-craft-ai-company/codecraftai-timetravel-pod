@@ -16,3 +16,10 @@
 - [x] 9. Test: registration failure is caught and returns `False`
 - [x] 10. Test: `unregister()` is a no-op if not registered
 - [x] 11. Test: instance_id is a valid UUID string
+
+## Wire Contract Tasks (server spec S1.1/S1.2, MYT-653, MYT-518)
+
+- [x] S1. Send the S1.1 register body to `/api/v1/processes/register`; keep `process_id`
+- [x] S2. Send the S1.2 unregister body to `/api/v1/processes/unregister`
+- [x] S3. Wire registration, stream identity and heartbeat into `configure_timetravel`
+- [x] S4. Test: payloads and paths (`remote/test_registration.py`); startup wiring against a 127.0.0.1 mock server (`test_configuration.py`)

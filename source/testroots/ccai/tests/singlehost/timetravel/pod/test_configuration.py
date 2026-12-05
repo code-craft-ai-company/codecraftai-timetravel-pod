@@ -177,3 +177,187 @@ def test_from_dict_with_empty_dict() -> None:
         registry.deactivate_all()
 
     return
+
+
+def test_from_dict_keeps_credentials_and_service_settings() -> None:
+    """
+        MYT-518: from_dict must read remote_credential, service_url and
+        service_credential.
+    """
+    config = TimeTravelConfig.from_dict({
+        "remote_enabled": True,
+        "remote_credential": "s3cret",
+        "service_url": "http://127.0.0.1:1",
+        "service_credential": "svc",
+    })
+    assert config.remote_credential == "s3cret"
+    assert config.service_url == "http://127.0.0.1:1"
+    assert config.service_credential == "svc"
+
+    return
+
+
+def test_configure_timetravel_does_not_truncate_backend_file() -> None:
+    """
+        MYT-519: configure_timetravel must not open-and-discard the configured
+        file backend (which truncates an existing trace), and must still reject
+        an unknown backend scheme.
+    """
+    import os
+    import pathlib
+    import shutil
+    import tempfile
+
+    workdir = tempfile.mkdtemp(prefix="myt519_")
+    try:
+        trace = os.path.join(workdir, "trace.bin")
+        with open(trace, "wb") as f:
+            f.write(b"yesterday's trace")
+        servers = configure_timetravel(TimeTravelConfig(backend_uri=pathlib.Path(trace).as_uri()))
+        for srv in servers.values():
+            srv.stop()
+        assert os.path.getsize(trace) == len(b"yesterday's trace"), (
+            "configure_timetravel truncated the existing trace file"
+        )
+
+        raised = False
+        try:
+            configure_timetravel(TimeTravelConfig(backend_uri="bogus://nowhere"))
+        except ValueError:
+            raised = True
+        assert raised
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    return
+
+
+def test_service_url_requires_credential_and_remote_control() -> None:
+    """
+        MYT-653: registering with the server requires the service credential
+        and the remote control server; a partial setup fails early.
+    """
+    from ccai.errors.exceptions import ConfigurationError
+
+    for config in (
+        TimeTravelConfig(service_url="http://127.0.0.1:1", remote_enabled=True),
+        TimeTravelConfig(service_url="http://127.0.0.1:1", service_credential="svc"),
+    ):
+        raised = False
+        try:
+            configure_timetravel(config)
+        except ConfigurationError:
+            raised = True
+        assert raised
+
+    return
+
+
+def test_configure_timetravel_registers_and_sets_stream_identity() -> None:
+    """
+        MYT-653 / MYT-518: with service settings, configure_timetravel registers
+        per server spec S1.1 (sending a generated instance credential that the
+        remote control server accepts), starts the heartbeat and sets the
+        stream identity to the server-assigned process id.
+    """
+    import json
+    import socket
+    import threading
+
+    from http.server import BaseHTTPRequestHandler
+    from http.server import HTTPServer
+
+    from ccai.timetravel.pod.backends.handshake import clear_stream_identity
+    from ccai.timetravel.pod.backends.handshake import get_stream_identity
+
+    received = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", 0))
+            received.append((self.path, json.loads(self.rfile.read(length).decode("utf-8"))))
+            self.send_response(201 if self.path.endswith("/register") else 200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"process_id": "proc-123", "status": "registered"}')
+            return
+
+        def log_message(self, format, *args) -> None:
+            return
+
+    http_server = HTTPServer(("127.0.0.1", 0), _Handler)
+    http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+    http_thread.start()
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    remote_port = probe.getsockname()[1]
+    probe.close()
+
+    servers = {}
+    try:
+        servers = configure_timetravel(TimeTravelConfig(
+            remote_enabled=True, remote_host="127.0.0.1", remote_port=remote_port,
+            service_url="http://127.0.0.1:{}".format(http_server.server_address[1]),
+            service_credential="svc-token",
+        ))
+
+        assert "heartbeat" in servers
+        identity = get_stream_identity()
+        assert identity is not None
+        assert identity.process_id == "proc-123"
+        assert identity.token == "svc-token"
+
+        path, payload = received[0]
+        assert path == "/api/v1/processes/register"
+        assert payload["credential_token"] == "svc-token"
+        assert payload["remote_control_address"] == "127.0.0.1:{}".format(remote_port)
+        instance_credential = payload["instance_credential"]
+        assert isinstance(instance_credential, str) and len(instance_credential) >= 32
+
+        request = {"command": "list_portals", "token": instance_credential, "params": {}}
+        with socket.create_connection(("127.0.0.1", remote_port), timeout=5) as client:
+            client.sendall(json.dumps(request).encode("utf-8") + b"\n")
+            reply = b""
+            while b"\n" not in reply:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                reply += chunk
+        assert json.loads(reply.split(b"\n", 1)[0].decode("utf-8"))["status"] == "ok"
+    finally:
+        for srv in servers.values():
+            srv.stop()
+        clear_stream_identity()
+        http_server.shutdown()
+        http_thread.join(timeout=2.0)
+
+    paths = [path for path, _ in received]
+    assert "/api/v1/processes/unregister" in paths
+
+    return
+
+
+def test_mcp_server_gets_a_generated_token() -> None:
+    """
+        MYT-017: an MCP server started without a configured token gets a
+        generated one.
+    """
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    mcp_port = probe.getsockname()[1]
+    probe.close()
+
+    servers = configure_timetravel(TimeTravelConfig(
+        mcp_enabled=True, mcp_transport="tcp", mcp_host="127.0.0.1", mcp_port=mcp_port,
+    ))
+    try:
+        token = servers["mcp"].auth_token
+        assert isinstance(token, str) and len(token) >= 32
+    finally:
+        for srv in servers.values():
+            srv.stop()
+
+    return

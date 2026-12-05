@@ -32,6 +32,11 @@ with common defaults and optional overrides.
 The `@trace_portal` decorator SHALL support both synchronous and asynchronous functions (using
 `inspect.iscoroutinefunction` to detect async).
 
+### REQ-4.2.6 Predicates see the call's arguments (MYT-520)
+WHEN a `@trace_portal` portal has a predicate, the predicate SHALL be evaluated with the decorated function's
+`__globals__` as globals and the call's bound arguments (positional, keyword and defaults applied) as locals.
+The arguments SHALL be bound only when a predicate is evaluated.
+
 ## Acceptance Criteria
 
 - AC-1: A function decorated with `@trace_portal("x")` traces when portal "x" is active.

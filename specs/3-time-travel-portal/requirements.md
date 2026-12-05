@@ -51,6 +51,33 @@ The `TimeTravelPortal` SHALL NOT use the `contextlib.contextmanager` decorator.
 ### REQ-3.2.8
 IF an exception occurs within the portal scope, THE portal SHALL still perform cleanup before re-raising.
 
+### REQ-3.2.9 Capture destination (wire contract, decisions D18/D28, MYT-016)
+The destination of a portal pass SHALL be chosen only by pod code from the portal's registry entry (F3.3)
+and the gateway's operator-configured `backend_uri`; a capture id is never used as a URI or a path:
+1. with a `session_id` (an MCP capture session): `<session directory>/<capture_id>.bin`, opened for append;
+   if the session is unknown (closed or expired) the pass does not trace;
+2. otherwise, with a gateway `backend_uri`: that backend, created with `create_backend(uri, capture_id=...)`
+   (F2.4): `file://` writes `<capture_id>.bin` next to the configured file, `tcp://`/`unix://` send the
+   capture id as the handshake `session_id` (F2.2);
+3. otherwise the in-memory recorder.
+The recorder comes from `gateway.acquire_recorder` and is released (flushed) at portal exit (MYT-134).
+
+### REQ-3.2.10 Predicate namespace (MYT-520)
+`TimeTravelPortal(name, *, predicate_namespace=None)` SHALL accept an optional callable returning
+`(globals, locals)` for evaluating the portal's predicate; without it the caller's frame is used. A predicate
+that is unsafe, malformed or raises SHALL leave the pass untraced.
+
+### REQ-3.2.11 Per-pass state (MYT-880)
+An activating pass SHALL bind a fresh tracing state (F0.1 REQ-0.1.9) and restore the previous state, and
+uninstall its hook manager (F1.1 REQ-1.1.10), at exit.
+
+### REQ-3.2.12 Predicate limits (MYT-253)
+A predicate SHALL be at most 1024 characters (`PREDICATE_MAX_LENGTH`) and SHALL be parsed with `ast` and
+checked against an allow-list of node types before it is evaluated. Calls, subscripts, lambdas,
+comprehensions, starred expressions, dunder attribute names and exponentiation (`**`) are not allowed.
+Attribute reads and operators on application objects can still run application code (properties,
+`__eq__`, ...), so predicates are operator input, not untrusted input.
+
 ## Acceptance Criteria
 
 - AC-1: Entering an activated portal on a clean thread starts tracing.

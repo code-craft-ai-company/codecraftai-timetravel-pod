@@ -46,6 +46,17 @@ WHEN a thread first accesses the tracing state, THE system SHALL initialize all 
 The system shall provide a module-level function to retrieve the thread-local tracing state for the
 calling thread.
 
+### REQ-0.1.8 Per-context state (MYT-880)
+The tracing state SHALL be held in a `contextvars.ContextVar`, so it is independent per thread **and per
+asyncio task**: a task sees the state of the context it was created in, and a portal pass entered in one
+task is never visible as active in another. The module SHALL provide `set_tracing_state(state)` (bind a
+state object to the current context) and `peek_tracing_state()` (return the bound state, or None, without
+creating one). `get_tracing_state()` creates and binds a default state on first access.
+
+### REQ-0.1.9
+Each activating portal pass (F3.2) SHALL bind a fresh `TracingState` and restore the previously bound state
+on exit, so concurrently running tasks never share a state object.
+
 ## Acceptance Criteria
 
 - AC-1: Two threads accessing the tracing state concurrently maintain completely independent values.

@@ -36,5 +36,5 @@ The `TraceFileReader` shall handle rotated trace files by accepting a list of fi
 ## Acceptance Criteria
 
 - AC-1: Reading a file written by the serializer reproduces the original events.
-- AC-2: `scan_headers()` returns envelope data without pickle deserialization.
+- AC-2: `scan_headers()` returns envelope data without parsing the JSON payload.
 - AC-3: The reader cleans up file handles on exit.

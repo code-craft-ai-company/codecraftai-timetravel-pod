@@ -4,8 +4,17 @@
     This module contains the :class:`TraceHookManager` class which installs
     a trace function on the current thread and dispatches trace events to
     a callback.
+
+    One dispatching trace function is installed per thread while at least one hook
+    manager is installed on it.  The dispatcher hands each new frame to the hook
+    manager of the *current context* (see :mod:`contextvars`), so asyncio tasks that
+    run interleaved on one event loop thread are traced only by their own portal.
+    The trace function that was installed before the first hook manager (a debugger
+    or coverage tracer) is restored when the last hook manager is uninstalled.
 """
 
+import contextvars
+import os
 import sys
 import threading
 
@@ -18,6 +27,36 @@ from ccai.timetravel.pod.traceevents import VariableSnapshotEvent
 from ccai.timetravel.pod.traceevents import ExceptionEvent
 
 
+# Frames of the pod's own modules (portal, gateway, recorders, backends) are never
+# traced: a capture describes the application, and the pod's objects must not be
+# snapshotted into it.
+POD_SOURCE_PREFIX = os.path.dirname(__file__) + os.sep
+
+_active_hook_manager: contextvars.ContextVar = contextvars.ContextVar(
+    "ccai_timetravel_hook_manager", default=None
+)
+
+_thread_trace = threading.local()
+
+
+def _dispatch_trace(frame, event, arg):
+    """
+        The global trace function installed on a thread while hook managers are active.
+
+        :param frame: The new stack frame.
+        :param event: The trace event type string (always "call" for a global trace function).
+        :param arg: The event-specific argument.
+
+        :returns: The local trace function for the frame, or None to leave it untraced.
+    """
+    hook_manager = _active_hook_manager.get()
+    if hook_manager is None:
+        rtnval = None
+    else:
+        rtnval = hook_manager._trace_function(frame, event, arg)
+    return rtnval
+
+
 class TraceHookManager:
     """
         Manages sys.settrace installation and event dispatch for a single thread.
@@ -28,7 +67,7 @@ class TraceHookManager:
 
     __slots__ = (
         "_record_callback", "_trace_calls", "_trace_lines",
-        "_trace_variables", "_clock", "_thread_id",
+        "_trace_variables", "_clock", "_thread_id", "_previous_manager",
     )
 
     def __init__(self, configuration: TraceConfiguration, record_callback) -> None:
@@ -44,20 +83,46 @@ class TraceHookManager:
         self._trace_variables = configuration.trace_variables
         self._clock = get_trace_clock()
         self._thread_id = threading.get_ident()
+        self._previous_manager = None
         return
 
     def install(self) -> None:
         """
             Install the trace function on the current thread.
+
+            The hook manager becomes the active hook manager of the current context.  The
+            first hook manager installed on a thread saves the thread's current trace
+            function (``sys.gettrace()``) so that :meth:`uninstall` can restore it.
         """
-        sys.settrace(self._trace_function)
+        self._previous_manager = _active_hook_manager.get()
+        _active_hook_manager.set(self)
+
+        install_count = getattr(_thread_trace, "install_count", 0)
+        if install_count == 0:
+            _thread_trace.previous_trace = sys.gettrace()
+            sys.settrace(_dispatch_trace)
+        _thread_trace.install_count = install_count + 1
         return
 
     def uninstall(self) -> None:
         """
             Remove the trace function from the current thread.
+
+            The previously active hook manager of the current context becomes active
+            again.  When the last hook manager of the thread is uninstalled, the trace
+            function that was installed before the first one is restored.
         """
-        sys.settrace(None)
+        _active_hook_manager.set(self._previous_manager)
+        self._previous_manager = None
+
+        install_count = getattr(_thread_trace, "install_count", 0)
+        if install_count <= 1:
+            previous_trace = getattr(_thread_trace, "previous_trace", None)
+            _thread_trace.install_count = 0
+            _thread_trace.previous_trace = None
+            sys.settrace(previous_trace)
+        else:
+            _thread_trace.install_count = install_count - 1
         return
 
     def _trace_function(self, frame, event, arg):
@@ -70,6 +135,10 @@ class TraceHookManager:
 
             :returns: This trace function (to remain installed for sub-calls).
         """
+        if event == "call" and frame.f_code.co_filename.startswith(POD_SOURCE_PREFIX):
+            rtnval = None
+            return rtnval
+
         timestamp_ns = self._clock.timestamp()
         record = self._record_callback
 

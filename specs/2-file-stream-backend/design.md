@@ -70,6 +70,22 @@ source/packages/ccai/timetravel/pod/backends/
     registry.py
 ```
 
+### File Creation, Flushing and Capture Files
+
+```python
+TRACE_FILE_MODE = 0o600
+
+flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0)
+flags |= os.O_APPEND if append else os.O_TRUNC
+self._file = os.fdopen(os.open(file_path, flags, TRACE_FILE_MODE), "ab" if append else "wb")
+```
+
+`write()` calls `self._file.flush()` after each write; the per-event buffering is done by the buffered
+writer (F1.4), so each backend write is already a batch.
+
+A capture id (`[A-Za-z0-9_-]{1,64}`, validated by the registry) selects the sibling file
+`os.path.join(os.path.dirname(path), capture_id + ".bin")`.
+
 ### Design Rationale
 
 - Binary mode (`wb` / `ab`) is used because trace data is pre-serialized bytes.

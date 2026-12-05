@@ -6,14 +6,25 @@
     pod subsystems from a single config object.
 """
 
+import secrets
+
 from typing import Optional
+
+from ccai.errors.exceptions import ConfigurationError
 
 from ccai.timetravel.pod.traceconfiguration import TraceConfiguration
 from ccai.timetravel.pod.traceconfiguration import DEFAULT_TRACE_CONFIGURATION
 from ccai.timetravel.pod.portalregistry import get_portal_registry
+from ccai.timetravel.pod.backends.handshake import set_stream_identity
 from ccai.timetravel.pod.backends.registry import create_default_registry
-from ccai.timetravel.pod.remote.server import RemoteControlServer
+from ccai.timetravel.pod.remote.heartbeat import HeartbeatSender
 from ccai.timetravel.pod.remote.mcpserver import McpServer
+from ccai.timetravel.pod.remote.registration import ServiceRegistration
+from ccai.timetravel.pod.remote.server import RemoteControlServer
+
+
+# Number of random bytes in a generated instance credential.
+INSTANCE_CREDENTIAL_BYTES = 32
 
 
 class TimeTravelConfig:
@@ -265,6 +276,9 @@ class TimeTravelConfig:
             remote_enabled=data.get("remote_enabled", False),
             remote_host=data.get("remote_host", "127.0.0.1"),
             remote_port=data.get("remote_port", 9876),
+            remote_credential=data.get("remote_credential"),
+            service_url=data.get("service_url"),
+            service_credential=data.get("service_credential"),
             mcp_enabled=data.get("mcp_enabled", False),
             mcp_transport=data.get("mcp_transport", "stdio"),
             mcp_host=data.get("mcp_host", "127.0.0.1"),
@@ -279,32 +293,62 @@ def configure_timetravel(config: TimeTravelConfig) -> dict:
     """
         Initialize the time travel pod with the given configuration.
 
-        Activates portals in the registry, optionally creates a stream
-        backend from the configured URI, and starts remote/MCP servers
-        if enabled.
+        Activates portals in the registry, validates the stream backend URI,
+        starts the remote control and MCP servers if enabled, and registers with
+        the time travel server when a ``service_url`` is configured.
+
+        Registration (pod spec F5.3) requires ``service_credential`` and
+        ``remote_enabled``.  The pod presents ``remote_credential`` to the server as
+        its ``instance_credential`` (the credential the server uses to send remote
+        control commands); when none is configured one is generated.  After a
+        successful registration the heartbeat is started and the server-assigned
+        process id and the service credential become the stream identity used in
+        the stream handshake (pod spec F2.2).
 
         :param config: The TimeTravelConfig to apply.
 
         :returns: A dictionary of created server instances that should be kept alive.
+                  Keys: "remote", "mcp", "registration", "heartbeat"; each value has
+                  a ``stop()`` method.
+
+        :raises: ConfigurationError
     """
     servers = {}
+
+    if config.service_url is not None:
+        if not config.service_credential or not config.remote_enabled:
+            err_msg_lines = [
+                "Registering with the time travel server requires 'service_credential' "
+                "and 'remote_enabled'."
+            ]
+            err_msg_lines.append("SERVICE_URL: {}".format(config.service_url))
+            err_msg_lines.append("SERVICE_CREDENTIAL SET: {}".format(bool(config.service_credential)))
+            err_msg_lines.append("REMOTE_ENABLED: {}".format(config.remote_enabled))
+            err_msg = "\n".join(err_msg_lines)
+            raise ConfigurationError(err_msg)
 
     # Activate portals
     registry = get_portal_registry()
     if config.active_portals:
         registry.activate_portals(config.active_portals)
 
-    # Create backend (if URI specified)
+    # Validate the backend URI scheme.  The backend itself is created by the
+    # gateway's portals when they record; creating it here would truncate an
+    # existing trace file or open a connection that is never used.
     if config.backend_uri:
         backend_registry = create_default_registry()
-        backend_registry.create_backend(config.backend_uri)
+        backend_registry.validate_uri(config.backend_uri)
+
+    remote_credential = config.remote_credential
+    if config.service_url is not None and remote_credential is None:
+        remote_credential = secrets.token_urlsafe(INSTANCE_CREDENTIAL_BYTES)
 
     # Start remote control server (if enabled)
     if config.remote_enabled:
         remote_server = RemoteControlServer(
             host=config.remote_host,
             port=config.remote_port,
-            credential=config.remote_credential
+            credential=remote_credential
         )
         remote_server.start()
         servers["remote"] = remote_server
@@ -338,5 +382,27 @@ def configure_timetravel(config: TimeTravelConfig) -> dict:
         else:
             mcp_server.start_background_stdio()
         servers["mcp"] = mcp_server
+
+    # Register with the time travel server (if configured)
+    if config.service_url is not None:
+        registration = ServiceRegistration(
+            service_url=config.service_url,
+            service_credential=config.service_credential,
+            remote_host=config.remote_host,
+            remote_port=config.remote_port,
+            instance_credential=remote_credential,
+        )
+        servers["registration"] = registration
+        if registration.register():
+            set_stream_identity(
+                token=config.service_credential, process_id=registration.process_id
+            )
+            heartbeat = HeartbeatSender(
+                service_url=config.service_url,
+                service_credential=config.service_credential,
+                instance_id=registration.process_id,
+            )
+            heartbeat.start()
+            servers["heartbeat"] = heartbeat
 
     return servers

@@ -40,6 +40,25 @@ def _dispatch(self, request: dict) -> dict:
     # ... dispatch to handler
 ```
 
+### MCP Token
+
+```python
+MCP_AUTH_TOKEN_BYTES = 32
+
+class McpServer:
+    def __init__(self, ..., auth_token: Optional[str] = None):
+        if auth_token is None:
+            auth_token = secrets.token_urlsafe(MCP_AUTH_TOKEN_BYTES)
+        self._auth_token = auth_token
+
+    @property
+    def auth_token(self) -> str: ...
+```
+
+Each tool's `inputSchema` has `"auth_token": {"type": "string"}` in `properties` and in `required`; the
+call handler checks it with `verify_credential` before dispatching. The operator reads the generated token
+from `McpServer.auth_token` (for example to hand it to the MCP client configuration).
+
 ### Design Rationale
 
 - `hmac.compare_digest` is used for constant-time comparison (stdlib, no dependencies).

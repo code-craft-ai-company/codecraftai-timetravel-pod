@@ -9,6 +9,7 @@
 import asyncio
 import hmac
 import logging
+import secrets
 import threading
 
 from typing import Any, Optional
@@ -18,27 +19,49 @@ import mcp.types as types
 from mcp.server import Server
 
 import os
-import tempfile
-import uuid
-import glob
 import json
 import time
-import shutil
 
+from ccai.timetravel.pod.capturesessions import get_capture_session_store
+from ccai.timetravel.pod.capturesessions import normalize_capture_id
 from ccai.timetravel.pod.portalregistry import get_portal_registry
 from ccai.timetravel.pod.reader import TraceFileReader
 from ccai.timetravel.pod.timeline import TimelineBuilder
+from ccai.timetravel.pod.traceevents import VariableSnapshotEvent
 from ccai.timetravel.pod.safeexpression import validate_expression
 
 
 logger = logging.getLogger(__name__)
+
+# Number of random bytes in a generated MCP auth token.
+MCP_AUTH_TOKEN_BYTES = 32
+
+# Seconds between scans for expired capture sessions.
+SESSION_CLEANUP_INTERVAL = 60.0
+
+# Mode of the Unix domain socket created by the pipe transport.
+MCP_PIPE_SOCKET_MODE = 0o600
+
+# Seconds stop() waits for the background server thread of the tcp/pipe transports.
+MCP_STOP_JOIN_TIMEOUT = 5.0
+
+_AUTH_TOKEN_PROPERTY = {
+    "type": "string",
+    "description": "The MCP auth token of this pod; required on every tool call."
+}
 
 
 class McpServer:
     """
         MCP Server for remote portal management via the Model Context Protocol.
 
-        Exposes tools: list_portals, activate_portal, deactivate_portal.
+        Exposes tools: create_session, renew_session, close_session, list_captures,
+        query_capture, list_portals, activate_portal, deactivate_portal.
+
+        Every tool call, on every transport (stdio, tcp and pipe), must carry the
+        server's auth token in the ``auth_token`` argument.  The token is the one
+        given to the constructor or, when none is given, a random token generated
+        when the server is created (read it from :attr:`auth_token`).
     """
 
     def __init__(self, name: str = "timetravel-pod",
@@ -47,39 +70,50 @@ class McpServer:
             Create an McpServer.
 
             :param name: The name of the MCP server.
-            :param auth_token: Optional shared-secret token; when set, every
-                               tool call must supply a matching ``auth_token``
-                               argument.
+            :param auth_token: Optional shared-secret token; when omitted a random
+                               token is generated.  Every tool call must supply a
+                               matching ``auth_token`` argument.
         """
         self._name = name
+        if auth_token is None:
+            auth_token = secrets.token_urlsafe(MCP_AUTH_TOKEN_BYTES)
         self._auth_token = auth_token
         self._server = Server(name)
         self._setup_tools()
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._serve_task: Optional[asyncio.Task] = None
+        self._client_tasks: set = set()
+        self._lifecycle_lock = threading.Lock()
+        self._stop_join_timeout = 0.1
         self._running = False
         self._sessions: dict[str, dict[str, Any]] = {}
         self._session_lock = threading.Lock()
+        self._stop_event = threading.Event()
 
         self._cleanup_thread = threading.Thread(target=self._cleanup_sessions_loop, daemon=True)
         self._cleanup_thread.start()
         return
 
+    @property
+    def auth_token(self) -> str:
+        """
+            The token every tool call must carry in its ``auth_token`` argument.
+        """
+        rtnval = self._auth_token
+        return rtnval
+
     def _require_auth(self, *, arguments: dict) -> None:
         """
-            Enforce the shared-secret token on a tool call when configured.
+            Enforce the shared-secret token on a tool call.
 
-            When no token is configured the server is local-trust and this is
-            a no-op.  When a token is configured, every tool call must carry a
-            matching ``auth_token`` argument; the comparison is constant-time.
+            Every tool call must carry a matching ``auth_token`` argument; the
+            comparison is constant-time.
 
             :param arguments: The tool-call arguments dict.
 
             :raises: ValueError
         """
-        if self._auth_token is None:
-            return
-
         provided = arguments.get("auth_token")
         if not isinstance(provided, str):
             raise ValueError("Missing 'auth_token' argument")
@@ -92,8 +126,7 @@ class McpServer:
         """
             Background loop to clean up expired sessions.
         """
-        while True:
-            time.sleep(60)  # Check every minute
+        while not self._stop_event.wait(SESSION_CLEANUP_INTERVAL):
             now = time.time()
             expired_sessions = []
 
@@ -108,12 +141,37 @@ class McpServer:
                     dirs_to_clean.append((session_id, info["dir"]))
 
             for session_id, session_dir in dirs_to_clean:
-                if os.path.exists(session_dir):
-                    try:
-                        shutil.rmtree(session_dir)
-                        logger.info("Cleaned up expired session: %s", session_id)
-                    except Exception as e:
-                        logger.error("Failed to clean up session directory %s: %s", session_dir, e)
+                try:
+                    get_capture_session_store().close_session(session_id=session_id)
+                    logger.info("Cleaned up expired session: %s", session_id)
+                except Exception as e:
+                    logger.error("Failed to clean up session directory %s: %s", session_dir, e)
+        return
+
+    def _get_session_dir(self, *, session_id: Any) -> str:
+        """
+            Return the directory of a session created by this server, renewing it.
+
+            Only sessions created by ``create_session`` (and not yet closed or expired)
+            are known; any other session id is rejected.
+
+            :param session_id: The session id supplied by the caller.
+
+            :returns: The session directory.
+
+            :raises: ValueError
+        """
+        if not session_id or not isinstance(session_id, str):
+            raise ValueError("Missing 'session_id' argument")
+
+        with self._session_lock:
+            info = self._sessions.get(session_id)
+            if info is None:
+                raise ValueError(f"Session not found or expired: {session_id}")
+            # Implicitly renew for 30 minutes on use, or retain the existing longer expiration
+            info["expires_at"] = max(info["expires_at"], time.time() + (30 * 60))
+            rtnval = info["dir"]
+        return rtnval
 
     def _setup_tools(self) -> None:
         """
@@ -128,11 +186,13 @@ class McpServer:
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "auth_token": _AUTH_TOKEN_PROPERTY,
                             "timespan": {
                                 "type": "integer",
                                 "description": "Optional timespan in minutes to keep the session alive (max 1440, default 30)."
                             }
-                        }
+                        },
+                        "required": ["auth_token"]
                     }
                 ),
                 types.Tool(
@@ -141,6 +201,7 @@ class McpServer:
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "auth_token": _AUTH_TOKEN_PROPERTY,
                             "session_id": {
                                 "type": "string",
                                 "description": "The session ID."
@@ -150,7 +211,7 @@ class McpServer:
                                 "description": "Optional timespan in minutes to extend the session (max 1440, default 30)."
                             }
                         },
-                        "required": ["session_id"]
+                        "required": ["auth_token", "session_id"]
                     }
                 ),
                 types.Tool(
@@ -159,12 +220,13 @@ class McpServer:
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "auth_token": _AUTH_TOKEN_PROPERTY,
                             "session_id": {
                                 "type": "string",
                                 "description": "The session ID to close."
                             }
                         },
-                        "required": ["session_id"]
+                        "required": ["auth_token", "session_id"]
                     }
                 ),
                 types.Tool(
@@ -173,12 +235,13 @@ class McpServer:
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "auth_token": _AUTH_TOKEN_PROPERTY,
                             "session_id": {
                                 "type": "string",
                                 "description": "The session ID."
                             }
                         },
-                        "required": ["session_id"]
+                        "required": ["auth_token", "session_id"]
                     }
                 ),
                 types.Tool(
@@ -187,13 +250,14 @@ class McpServer:
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "auth_token": _AUTH_TOKEN_PROPERTY,
                             "session_id": {
                                 "type": "string",
                                 "description": "The session ID."
                             },
                             "capture_id": {
                                 "type": "string",
-                                "description": "The capture ID."
+                                "description": "The capture ID (a name as returned by list_captures, never a path)."
                             },
                             "line_number": {
                                 "type": "integer",
@@ -204,7 +268,7 @@ class McpServer:
                                 "description": "Optional variable name to query."
                             }
                         },
-                        "required": ["session_id", "capture_id"]
+                        "required": ["auth_token", "session_id", "capture_id"]
                     }
                 ),
                 types.Tool(
@@ -212,7 +276,10 @@ class McpServer:
                     description="List all registered time travel portals and their activation state.",
                     inputSchema={
                         "type": "object",
-                        "properties": {}
+                        "properties": {
+                            "auth_token": _AUTH_TOKEN_PROPERTY
+                        },
+                        "required": ["auth_token"]
                     }
                 ),
                 types.Tool(
@@ -221,6 +288,7 @@ class McpServer:
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "auth_token": _AUTH_TOKEN_PROPERTY,
                             "name": {
                                 "type": "string",
                                 "description": "The name of the portal to activate."
@@ -235,14 +303,14 @@ class McpServer:
                             },
                             "capture_id": {
                                 "type": "string",
-                                "description": "Optional unique ID for the capture. If not provided, a random UUID will be generated."
+                                "description": "Optional opaque capture ID (1-64 letters, digits, '_' or '-'; never a path or URI). With a session_id a random ID is generated when omitted; without one the ID is resolved by the pod's configured stream backend."
                             },
                             "session_id": {
                                 "type": "string",
-                                "description": "Optional session ID for the capture. If provided, the capture will be stored in the session directory."
+                                "description": "Optional ID of a session created by create_session. If provided, the capture is stored in that session."
                             }
                         },
-                        "required": ["name"]
+                        "required": ["auth_token", "name"]
                     }
                 ),
                 types.Tool(
@@ -251,12 +319,13 @@ class McpServer:
                     inputSchema={
                         "type": "object",
                         "properties": {
+                            "auth_token": _AUTH_TOKEN_PROPERTY,
                             "name": {
                                 "type": "string",
                                 "description": "The name of the portal to deactivate."
                             }
                         },
-                        "required": ["name"]
+                        "required": ["auth_token", "name"]
                     }
                 )
             ]
@@ -273,9 +342,9 @@ class McpServer:
                 if timespan <= 0 or timespan > 1440:
                     raise ValueError("'timespan' must be between 1 and 1440 minutes")
 
-                session_id = str(uuid.uuid4())
-                session_dir = os.path.join(tempfile.gettempdir(), f"ccai_session_{session_id}")
-                os.makedirs(session_dir, exist_ok=True)
+                # The session directory is created private (mode 0700) under an
+                # unpredictable name; the session id is not part of the path.
+                session_id, session_dir = get_capture_session_store().create_session()
 
                 expires_at = time.time() + (timespan * 60)
                 with self._session_lock:
@@ -318,28 +387,20 @@ class McpServer:
                     info = self._sessions.pop(session_id)
                     session_dir = info["dir"]
 
-                if os.path.exists(session_dir):
-                    try:
-                        shutil.rmtree(session_dir)
-                    except Exception as e:
-                        logger.error("Failed to clean up session directory %s: %s", session_dir, e)
-                        raise ValueError(f"Session closed but failed to clean up directory: {e}")
+                try:
+                    get_capture_session_store().close_session(session_id=session_id)
+                except Exception as e:
+                    logger.error("Failed to clean up session directory %s: %s", session_dir, e)
+                    raise ValueError(f"Session closed but failed to clean up directory: {e}")
 
                 return [{"type": "text", "text": json.dumps({"session_id": session_id, "status": "closed"})}]
             elif name == "list_captures":
                 session_id = arguments.get("session_id")
-                if not session_id:
-                    raise ValueError("Missing 'session_id' argument")
+                self._get_session_dir(session_id=session_id)
 
-                with self._session_lock:
-                    if session_id in self._sessions:
-                        # Implicitly renew for 30 minutes on use, or retain the existing longer expiration
-                        self._sessions[session_id]["expires_at"] = max(self._sessions[session_id]["expires_at"], time.time() + (30 * 60))
-
-                session_dir = os.path.join(tempfile.gettempdir(), f"ccai_session_{session_id}")
-                if not os.path.exists(session_dir):
-                    raise ValueError(f"Session directory not found: {session_dir}")
-                captures = [os.path.basename(f) for f in glob.glob(os.path.join(session_dir, "*.bin"))]
+                captures = get_capture_session_store().list_capture_files(session_id=session_id)
+                if captures is None:
+                    raise ValueError(f"Session not found or expired: {session_id}")
                 return [{"type": "text", "text": json.dumps({"captures": captures})}]
             elif name == "query_capture":
                 session_id = arguments.get("session_id")
@@ -350,19 +411,17 @@ class McpServer:
                 if not session_id or not capture_id:
                     raise ValueError("Missing 'session_id' or 'capture_id' argument")
 
-                with self._session_lock:
-                    if session_id in self._sessions:
-                        # Implicitly renew for 30 minutes on use, or retain the existing longer expiration
-                        self._sessions[session_id]["expires_at"] = max(self._sessions[session_id]["expires_at"], time.time() + (30 * 60))
-
-                if not capture_id.endswith(".bin"):
-                    capture_id += ".bin"
-
-                session_dir = os.path.join(tempfile.gettempdir(), f"ccai_session_{session_id}")
-                capture_path = os.path.join(session_dir, capture_id)
+                # Only a session created by this server, and only a capture name inside
+                # its private directory, can be read; never a caller-supplied path.
+                self._get_session_dir(session_id=session_id)
+                capture_path = get_capture_session_store().resolve_capture_path(
+                    session_id=session_id, capture_id=capture_id
+                )
+                if capture_path is None:
+                    raise ValueError(f"Session not found or expired: {session_id}")
 
                 if not os.path.exists(capture_path):
-                    raise ValueError(f"Capture file not found: {capture_path}")
+                    raise ValueError(f"Capture not found: {normalize_capture_id(capture_id=capture_id)}")
 
                 builder = TimelineBuilder()
                 with TraceFileReader(capture_path) as reader:
@@ -371,8 +430,8 @@ class McpServer:
                 timeline = builder.build()
                 results = []
 
-                # Find VariableSnapshot events
-                from ccai.timetravel.pod.traceevents import VariableSnapshotEvent
+                # Find VariableSnapshot events.  The trace format is data-only, so
+                # every captured value is already JSON data or a repr record.
                 for event in timeline:
                     if isinstance(event, VariableSnapshotEvent):
                         if line_number is not None and event.lineno != line_number:
@@ -416,22 +475,21 @@ class McpServer:
                 capture_id = arguments.get("capture_id")
                 session_id = arguments.get("session_id")
 
-                if session_id:
-                    if not capture_id:
-                        capture_id = str(uuid.uuid4())
-
-                    if not capture_id.endswith(".bin"):
-                        capture_id += ".bin"
-
-                    session_dir = os.path.join(tempfile.gettempdir(), f"ccai_session_{session_id}")
-                    if not os.path.exists(session_dir):
-                        os.makedirs(session_dir, exist_ok=True)
-
-                    capture_path = os.path.join(session_dir, capture_id)
-                    capture_id = f"file://{capture_path}"
+                # The capture id is an opaque name (never a path or URI) and a session
+                # must be one created by this server; neither selects a destination by
+                # itself.  The pod resolves the destination: the session's private
+                # directory, or the operator-configured stream backend.
+                if capture_id is not None:
+                    capture_id = normalize_capture_id(capture_id=capture_id)
+                if session_id is not None:
+                    self._get_session_dir(session_id=session_id)
 
                 registry = get_portal_registry()
-                registry.activate_portal(portal_name, expression=expression, once=once, capture_id=capture_id)
+                registry.activate_portal(
+                    portal_name, expression=expression, once=once,
+                    capture_id=capture_id, session_id=session_id,
+                )
+                capture_id = registry.get_portal_info(portal_name).get("capture_id")
                 return [{"type": "text", "text": f"Activated portal: {portal_name} with capture_id: {capture_id}"}]
             elif name == "deactivate_portal":
                 portal_name = arguments.get("name")
@@ -465,20 +523,7 @@ class McpServer:
         """
             Start the MCP server on a background thread using standard I/O streams.
         """
-        self._running = True
-
-        def _target() -> None:
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-            try:
-                self._loop.run_until_complete(self._run_server())
-            except Exception as e:
-                logger.error("MCP Server error: %s", e)
-            finally:
-                self._loop.close()
-
-        self._thread = threading.Thread(target=_target, daemon=True)
-        self._thread.start()
+        self._start_background(self._run_server(), join_timeout=0.1, transport="stdio")
         return
 
     async def _run_server(self) -> None:
@@ -523,123 +568,40 @@ class McpServer:
     def start_background_tcp(self, host: str, port: int) -> None:
         """
             Start the MCP server on a background thread using a TCP socket.
+
+            Every tool call must carry the server's auth token; a connection is closed
+            on the first line that is not a valid JSON-RPC message.
         """
-        self._running = True
-
-        def _target() -> None:
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-            try:
-                self._loop.run_until_complete(self._run_tcp_server(host, port))
-            except Exception as e:
-                logger.error("MCP Server TCP error: %s", e)
-            finally:
-                self._loop.close()
-
-        self._thread = threading.Thread(target=_target, daemon=True)
-        self._thread.start()
+        self._start_background(
+            self._run_tcp_server(host, port), join_timeout=MCP_STOP_JOIN_TIMEOUT, transport="TCP"
+        )
         return
 
     async def _run_tcp_server(self, host: str, port: int) -> None:
         """
             Internal coroutine to run the MCP server over a TCP socket.
         """
-        import anyio
-        from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-        import mcp.types as types
-        from mcp.shared.message import SessionMessage
-
-        async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-            producer_read, consumer_read = anyio.create_memory_object_stream(100)
-            producer_write, consumer_write = anyio.create_memory_object_stream(100)
-
-            async def _read_from_socket():
-                try:
-                    while True:
-                        line = await reader.readline()
-                        if not line:
-                            break
-                        try:
-                            msg = json.loads(line.decode('utf-8'))
-                            parsed_msg = types.JSONRPCMessage.model_validate(msg)
-                            await producer_read.send(
-                                SessionMessage(message=parsed_msg, metadata=None)
-                            )
-                        except json.JSONDecodeError:
-                            continue
-                except anyio.ClosedResourceError:
-                    # The session closed its receive stream because the MCP session ended; there is
-                    # nothing more to forward, so reading from the socket simply stops.
-                    pass
-                finally:
-                    producer_read.close()
-
-            async def _write_to_socket():
-                try:
-                    async with consumer_write:
-                        async for msg in consumer_write:
-                            # msg is a SessionMessage, we want to write msg.message
-                            msg_inner = getattr(msg, "message", msg)
-                            if hasattr(msg_inner, "model_dump"):
-                                data = msg_inner.model_dump(by_alias=True, exclude_none=True)
-                                writer.write((json.dumps(data) + "\n").encode('utf-8'))
-                            else:
-                                writer.write((json.dumps(msg_inner) + "\n").encode('utf-8'))
-                            await writer.drain()
-                finally:
-                    writer.close()
-                    await writer.wait_closed()
-
-            read_task = asyncio.create_task(_read_from_socket())
-            write_task = asyncio.create_task(_write_to_socket())
-
-            try:
-                await self._server.run(
-                    consumer_read,
-                    producer_write,
-                    self._server.create_initialization_options()
-                )
-            except Exception as e:
-                logger.error("Error in TCP client: %s", e)
-            finally:
-                read_task.cancel()
-                write_task.cancel()
-                writer.close()
-                await writer.wait_closed()
-
-        server = await asyncio.start_server(handle_client, host, port)
-        async with server:
-            await server.serve_forever()
+        server = await asyncio.start_server(self._on_stream_client, host, port)
+        await self._serve_until_cancelled(server)
+        return
 
     def start_background_pipe(self, pipe_name: str) -> None:
         """
             Start the MCP server on a background thread using a named pipe / Unix domain socket.
+
+            The socket file is made accessible to the owner only (mode 0600).  Every tool
+            call must carry the server's auth token; a connection is closed on the first
+            line that is not a valid JSON-RPC message.
         """
-        self._running = True
-
-        def _target() -> None:
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-            try:
-                self._loop.run_until_complete(self._run_pipe_server(pipe_name))
-            except Exception as e:
-                logger.error("MCP Server Pipe error: %s", e)
-            finally:
-                self._loop.close()
-
-        self._thread = threading.Thread(target=_target, daemon=True)
-        self._thread.start()
+        self._start_background(
+            self._run_pipe_server(pipe_name), join_timeout=MCP_STOP_JOIN_TIMEOUT, transport="Pipe"
+        )
         return
 
     async def _run_pipe_server(self, pipe_name: str) -> None:
         """
             Internal coroutine to run the MCP server over a named pipe / Unix domain socket.
         """
-        import os
-        import anyio
-        import mcp.types as types
-        from mcp.shared.message import SessionMessage
-
         # Ensure the socket is removed if it already exists
         if os.path.exists(pipe_name):
             try:
@@ -649,80 +611,167 @@ class McpServer:
                 # 'start_unix_server' below fails and reports the problem.
                 pass
 
-        async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-            producer_read, consumer_read = anyio.create_memory_object_stream(100)
-            producer_write, consumer_write = anyio.create_memory_object_stream(100)
-
-            async def _read_from_socket():
-                try:
-                    while True:
-                        line = await reader.readline()
-                        if not line:
-                            break
-                        try:
-                            msg = json.loads(line.decode('utf-8'))
-                            parsed_msg = types.JSONRPCMessage.model_validate(msg)
-                            await producer_read.send(
-                                SessionMessage(message=parsed_msg, metadata=None)
-                            )
-                        except json.JSONDecodeError:
-                            continue
-                except anyio.ClosedResourceError:
-                    # The session closed its receive stream because the MCP session ended; there is
-                    # nothing more to forward, so reading from the socket simply stops.
-                    pass
-                finally:
-                    producer_read.close()
-
-            async def _write_to_socket():
-                try:
-                    async with consumer_write:
-                        async for msg in consumer_write:
-                            msg_inner = getattr(msg, "message", msg)
-                            if hasattr(msg_inner, "model_dump"):
-                                data = msg_inner.model_dump(by_alias=True, exclude_none=True)
-                                writer.write((json.dumps(data) + "\n").encode('utf-8'))
-                            else:
-                                writer.write((json.dumps(msg_inner) + "\n").encode('utf-8'))
-                            await writer.drain()
-                finally:
-                    writer.close()
-                    await writer.wait_closed()
-
-            read_task = asyncio.create_task(_read_from_socket())
-            write_task = asyncio.create_task(_write_to_socket())
-
-            try:
-                await self._server.run(
-                    consumer_read,
-                    producer_write,
-                    self._server.create_initialization_options()
-                )
-            except Exception as e:
-                logger.error("Error in Pipe client: %s", e)
-            finally:
-                read_task.cancel()
-                write_task.cancel()
-                writer.close()
-                await writer.wait_closed()
-
         if not hasattr(asyncio, "start_unix_server"):
             raise NotImplementedError("Named pipes / Unix domain sockets are not supported on this platform.")
 
-        server = await asyncio.start_unix_server(handle_client, path=pipe_name)
-        async with server:
-            await server.serve_forever()
+        server = await asyncio.start_unix_server(self._on_stream_client, path=pipe_name)
+        os.chmod(pipe_name, MCP_PIPE_SOCKET_MODE)
+        await self._serve_until_cancelled(server)
+        return
+
+    def _start_background(self, coroutine, *, join_timeout: float, transport: str) -> None:
+        """
+            Run a server coroutine as a task on a new event loop in a background thread.
+
+            :param coroutine: The coroutine that runs the server.
+            :param join_timeout: Seconds :meth:`stop` waits for the thread.
+            :param transport: The transport name used in log messages.
+        """
+        self._running = True
+        self._stop_join_timeout = join_timeout
+        loop = asyncio.new_event_loop()
+        with self._lifecycle_lock:
+            self._loop = loop
+            self._serve_task = loop.create_task(coroutine)
+        serve_task = self._serve_task
+
+        def _target() -> None:
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(serve_task)
+            except asyncio.CancelledError:
+                # stop() cancelled the server task: this is the normal shutdown path.
+                logger.debug("MCP Server %s transport stopped", transport)
+            except Exception as e:
+                logger.error("MCP Server %s error: %s", transport, e)
+            finally:
+                with self._lifecycle_lock:
+                    self._loop = None
+                    self._serve_task = None
+                loop.close()
+
+        self._thread = threading.Thread(target=_target, daemon=True)
+        self._thread.start()
+        return
+
+    async def _serve_until_cancelled(self, server: asyncio.AbstractServer) -> None:
+        """
+            Serve connections until the serving task is cancelled, then close the
+            listener and every open client connection.
+
+            :param server: The started asyncio server.
+        """
+        try:
+            async with server:
+                await server.serve_forever()
+        finally:
+            client_tasks = list(self._client_tasks)
+            for client_task in client_tasks:
+                client_task.cancel()
+            if client_tasks:
+                await asyncio.gather(*client_tasks, return_exceptions=True)
+        return
+
+    async def _on_stream_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """
+            Track a tcp/pipe client connection while it is served.
+        """
+        client_task = asyncio.current_task()
+        self._client_tasks.add(client_task)
+        try:
+            await self._handle_stream_client(reader, writer)
+        finally:
+            self._client_tasks.discard(client_task)
+        return
+
+    async def _handle_stream_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """
+            Run one MCP session over a newline-delimited JSON-RPC stream (tcp or pipe).
+
+            The connection is closed on the first line that is not a valid JSON-RPC
+            message, so a request of another protocol (for example an HTTP request
+            sent by a web page) cannot smuggle MCP messages in its body.
+        """
+        import anyio
+        from mcp.shared.message import SessionMessage
+
+        producer_read, consumer_read = anyio.create_memory_object_stream(100)
+        producer_write, consumer_write = anyio.create_memory_object_stream(100)
+
+        async def _read_from_socket():
+            try:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        break
+                    try:
+                        msg = json.loads(line.decode('utf-8'))
+                        parsed_msg = types.JSONRPCMessage.model_validate(msg)
+                    except ValueError:
+                        # Covers undecodable bytes, invalid JSON and pydantic's ValidationError
+                        # (a ValueError subclass) for JSON that is not a JSON-RPC message.
+                        logger.warning("MCP client sent a line that is not a JSON-RPC message; closing the connection")
+                        break
+                    await producer_read.send(
+                        SessionMessage(message=parsed_msg, metadata=None)
+                    )
+            except anyio.ClosedResourceError:
+                # The session closed its receive stream because the MCP session ended; there is
+                # nothing more to forward, so reading from the socket simply stops.
+                pass
+            finally:
+                producer_read.close()
+
+        async def _write_to_socket():
+            try:
+                async with consumer_write:
+                    async for msg in consumer_write:
+                        # msg is a SessionMessage, we want to write msg.message
+                        msg_inner = getattr(msg, "message", msg)
+                        if hasattr(msg_inner, "model_dump"):
+                            data = msg_inner.model_dump(by_alias=True, exclude_none=True)
+                            writer.write((json.dumps(data) + "\n").encode('utf-8'))
+                        else:
+                            writer.write((json.dumps(msg_inner) + "\n").encode('utf-8'))
+                        await writer.drain()
+            finally:
+                writer.close()
+
+        read_task = asyncio.create_task(_read_from_socket())
+        write_task = asyncio.create_task(_write_to_socket())
+
+        try:
+            await self._server.run(
+                consumer_read,
+                producer_write,
+                self._server.create_initialization_options()
+            )
+        except Exception as e:
+            logger.error("Error in MCP stream client: %s", e)
+        finally:
+            read_task.cancel()
+            write_task.cancel()
+            writer.close()
+        return
 
     def stop(self) -> None:
         """
             Stop the background MCP server if running.
+
+            For the tcp and pipe transports the listener and every open connection are
+            closed before this returns.  The stdio transport stops when its blocking
+            read of standard input returns.  The session clean-up thread is stopped.
         """
-        if self._running and self._loop is not None:
-            self._running = False
-            # Can't easily cancel stdin reading without closing stdin, but we signal
-            # the thread to exit if it can.
+        self._running = False
+        self._stop_event.set()
+
+        with self._lifecycle_lock:
+            loop = self._loop
+            serve_task = self._serve_task
+            if loop is not None and serve_task is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(serve_task.cancel)
+
         if self._thread is not None:
-            # wait a short period since this blocks on standard in.
-            self._thread.join(timeout=0.1)
+            self._thread.join(timeout=self._stop_join_timeout)
             self._thread = None
         return

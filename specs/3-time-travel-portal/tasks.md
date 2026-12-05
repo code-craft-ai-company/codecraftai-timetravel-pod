@@ -20,3 +20,12 @@
 - [x] 13. Test: with `record_inner_portals=False`, no annotation events for nested portals
 - [x] 14. Test: exiting the outermost portal resets tracing state
 - [x] 15. Test: exceptions propagate through the portal after cleanup
+
+## Recording Tasks (MYT-016, MYT-134, MYT-135, MYT-520, MYT-880)
+
+- [x] P1. Choose the destination by the rules of REQ-3.2.9; buffered `PortalTraceRecorder` with a lock
+- [x] P2. Acquire/release the shared recorder per pass
+- [x] P3. Add `predicate_namespace`
+- [x] P4. Bind a fresh state per pass and restore the previous one
+- [x] P5. Tests in `test_portal_recording.py` and `remote/test_mcpserver_security.py`
+- [x] P6. Remove `ast.Pow` from the predicate allow-list and cap predicate length (MYT-253); tests in `test_safeexpression.py`

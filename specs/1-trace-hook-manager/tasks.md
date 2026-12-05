@@ -19,3 +19,10 @@
 - [x] 12. Test: exceptions produce `ExceptionEvent` objects regardless of configuration
 - [x] 13. Test: `uninstall()` stops all event production
 - [x] 14. Test: events carry the correct thread ID
+
+## Dispatch Tasks (MYT-880, MYT-135)
+
+- [x] D1. Install one per-thread dispatcher; bind hook managers per context
+- [x] D2. Save and restore the previous trace function
+- [x] D3. Skip the pod's own frames
+- [x] D4. Test: previous tracer restored; async portals isolated; pod frames not recorded (`test_portal_recording.py`)

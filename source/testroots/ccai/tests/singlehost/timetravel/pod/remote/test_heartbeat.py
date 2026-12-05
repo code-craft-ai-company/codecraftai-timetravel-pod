@@ -143,7 +143,8 @@ def test_failed_heartbeat_does_not_crash() -> None:
 
 def test_heartbeat_payload_contains_required_fields() -> None:
     """
-        Verify heartbeat payload contains instance_id and timestamp.
+        Verify the heartbeat follows server spec S1.3: path
+        /api/v1/processes/heartbeat and payload {process_id, credential_token}.
     """
     server, port, server_thread = _setup_mock_server()
     try:
@@ -161,10 +162,9 @@ def test_heartbeat_payload_contains_required_fields() -> None:
         assert len(server.received_heartbeats) > 0
 
         hb = server.received_heartbeats[0]
-        assert hb["path"] == "/heartbeat"
-        assert hb["payload"]["instance_id"] == "my-instance-123"
-        assert "timestamp" in hb["payload"]
-        assert hb["authorization"] == "Bearer hb_token"
+        assert hb["path"] == "/api/v1/processes/heartbeat"
+        assert hb["payload"] == {"process_id": "my-instance-123", "credential_token": "hb_token"}
+        assert hb["authorization"] is None
     finally:
         _teardown_mock_server(server=server, server_thread=server_thread)
 

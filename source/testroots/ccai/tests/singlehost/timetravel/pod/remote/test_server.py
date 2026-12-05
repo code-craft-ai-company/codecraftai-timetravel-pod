@@ -278,3 +278,132 @@ def test_auth_accepts_correct_token() -> None:
         _teardown_remote_control_server_auth(server=server)
 
     return
+
+
+def test_idle_client_does_not_block_remote_control_server() -> None:
+    """
+        MYT-287: a connected client that sends nothing must not stop a second
+        client from being served.
+    """
+    registry, server = _setup_remote_control_server()
+    idle = socket.create_connection((server.host, server.port), timeout=2)
+    try:
+        response = _send_command(host=server.host, port=server.port, command="list_portals")
+        assert response["status"] == "ok"
+    finally:
+        idle.close()
+        _teardown_remote_control_server(registry=registry, server=server)
+
+    return
+
+
+def test_oversized_request_is_refused() -> None:
+    """
+        MYT-287: a request without a newline is not buffered beyond the size
+        limit; the connection is closed without a reply.
+    """
+    from ccai.timetravel.pod.remote.server import MAX_REQUEST_SIZE
+
+    registry, server = _setup_remote_control_server()
+    try:
+        sock = socket.create_connection((server.host, server.port), timeout=5)
+        try:
+            payload = b"x" * (MAX_REQUEST_SIZE + 8192)
+            try:
+                sock.sendall(payload)
+            except OSError:
+                # The server may already have closed the connection.
+                pass
+            reply = b""
+            try:
+                reply = sock.recv(4096)
+            except OSError:
+                reply = b""
+            assert reply == b""
+        finally:
+            sock.close()
+    finally:
+        _teardown_remote_control_server(registry=registry, server=server)
+
+    return
+
+
+def test_activate_portal_rejects_unsafe_expression_and_path_capture_id() -> None:
+    """
+        MYT-253 / MYT-016: activate_portal validates the predicate and the
+        capture id before activating the portal.
+    """
+    registry, server = _setup_remote_control_server()
+    try:
+        response = _send_command(
+            host=server.host, port=server.port, command="activate_portal",
+            params={"name": "unsafe_portal", "expression": "9**9**9**9"},
+        )
+        assert response["status"] == "error"
+        assert not registry.is_portal_active("unsafe_portal")
+
+        response = _send_command(
+            host=server.host, port=server.port, command="activate_portal",
+            params={"name": "path_portal", "capture_id": "file:///etc/passwd"},
+        )
+        assert response["status"] == "error"
+        assert not registry.is_portal_active("path_portal")
+
+        response = _send_command(
+            host=server.host, port=server.port, command="activate_portal",
+            params={"name": "capture_portal", "capture_id": "server-session-1"},
+        )
+        assert response["status"] == "ok"
+        assert registry.get_portal_info("capture_portal")["capture_id"] == "server-session-1"
+    finally:
+        _teardown_remote_control_server(registry=registry, server=server)
+
+    return
+
+
+def test_get_and_update_configuration() -> None:
+    """
+        MYT-136 (pod side): get_configuration returns the active gateway's
+        trace configuration and update_configuration replaces fields of it.
+    """
+    from ccai.timetravel.pod.gateway import TimeTravelGateway
+    from ccai.timetravel.pod.traceconfiguration import TraceConfiguration
+
+    registry, server = _setup_remote_control_server()
+    try:
+        response = _send_command(host=server.host, port=server.port, command="get_configuration")
+        assert response["status"] == "error"
+
+        gateway = TimeTravelGateway(configuration=TraceConfiguration(trace_calls=True))
+        with gateway:
+            response = _send_command(host=server.host, port=server.port, command="get_configuration")
+            assert response == {"status": "ok", "data": {"configuration": {
+                "trace_calls": True, "trace_lines": False,
+                "trace_variables": False, "record_inner_portals": False,
+            }}}
+
+            response = _send_command(
+                host=server.host, port=server.port, command="update_configuration",
+                params={"trace_lines": True, "record_inner_portals": True},
+            )
+            assert response["status"] == "ok"
+            assert response["data"]["configuration"]["trace_lines"] is True
+            assert gateway.configuration.trace_lines
+            assert gateway.configuration.record_inner_portals
+            assert gateway.configuration.trace_calls
+
+            response = _send_command(
+                host=server.host, port=server.port, command="update_configuration",
+                params={"granularity": "line_level"},
+            )
+            assert response["status"] == "error"
+
+            response = _send_command(
+                host=server.host, port=server.port, command="update_configuration",
+                params={"trace_lines": "yes"},
+            )
+            assert response["status"] == "error"
+    finally:
+        _teardown_remote_control_server(registry=registry, server=server)
+
+    return

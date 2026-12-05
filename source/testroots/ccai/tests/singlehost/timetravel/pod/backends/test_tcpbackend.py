@@ -162,3 +162,32 @@ def test_connection_refused_raises_error() -> None:
         server.stop()
 
     return
+
+
+def test_write_after_failed_reconnect_does_not_raise() -> None:
+    """
+        MYT-133: after a failed reconnect the backend has no socket; the next
+        write must try again and drop the data instead of raising.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    backend = TcpStreamBackend("127.0.0.1", port, connect_timeout=1.0,
+                               max_retries=1, retry_backoff=0.01)
+    conn, _ = listener.accept()
+    conn.close()
+    listener.close()
+    # Force the send path to fail as it does after a peer reset.
+    backend._socket.close()
+
+    try:
+        backend.write(b"first")   # reconnect fails -> data dropped, no socket
+        backend.write(b"second")  # must also just drop
+    except AttributeError as xcpt:
+        raise AssertionError(f"write() after failed reconnect raised: {xcpt!r}")
+    finally:
+        backend.close()
+
+    return

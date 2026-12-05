@@ -204,3 +204,44 @@ def test_connection_to_nonexistent_socket_raises_error() -> None:
         _teardown_server(temp_dir=temp_dir, server=server)
 
     return
+
+
+def test_write_after_failed_reconnect_does_not_raise() -> None:
+    """
+        MYT-133: after a failed reconnect the backend has no socket; the next
+        write must try again and drop the data instead of raising.
+    """
+    _require_unix_sockets()
+
+    temp_dir = tempfile.mkdtemp()
+    original_cwd = os.getcwd()
+    # Relative socket path: keeps sun_path short even for a deep TMPDIR.
+    os.chdir(temp_dir)
+    path = "s.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(path)
+    listener.listen(1)
+    try:
+        backend = UnixStreamBackend(path, connect_timeout=1.0,
+                                    max_retries=1, retry_backoff=0.01)
+        conn, _ = listener.accept()
+        conn.close()
+        listener.close()
+        os.unlink(path)
+        backend._socket.close()
+        try:
+            backend.write(b"first")
+            backend.write(b"second")
+        except AttributeError as xcpt:
+            raise AssertionError(f"write() after failed reconnect raised: {xcpt!r}")
+        finally:
+            backend.close()
+    finally:
+        listener.close()
+        os.chdir(original_cwd)
+        if os.path.exists(temp_dir):
+            for f in os.listdir(temp_dir):
+                os.remove(os.path.join(temp_dir, f))
+            os.rmdir(temp_dir)
+
+    return

@@ -82,6 +82,36 @@ class ServiceRegistration:
         return rtnval
 ```
 
+### Wire Contract (server spec S1.1/S1.2)
+
+```python
+REGISTER_PATH = "/api/v1/processes/register"
+UNREGISTER_PATH = "/api/v1/processes/unregister"
+
+class ServiceRegistration:
+    def __init__(self, service_url, service_credential, remote_host, remote_port,
+                 instance_credential, *, application_name=None): ...
+    @property
+    def process_id(self) -> Optional[str]: ...   # assigned by the server at registration
+    def build_register_payload(self) -> dict: ...
+    def register(self) -> bool: ...               # POST REGISTER_PATH, keeps response["process_id"]
+    def unregister(self) -> None: ...             # POST UNREGISTER_PATH {"process_id", "credential_token"}
+    def stop(self) -> None: ...                   # unregister()
+```
+
+```
+POST /api/v1/processes/register
+{"credential_token":"<svc>","host":"web-1","pid":4242,"application_name":"app.py",
+ "pod_version":"1.4.0","remote_control_address":"127.0.0.1:9876","instance_credential":"<generated>"}
+-> 201 {"process_id":"<uuid>","status":"registered"}
+
+POST /api/v1/processes/unregister
+{"process_id":"<uuid>","credential_token":"<svc>"}
+```
+
+The credential travels in the body as server spec S1 requires; the earlier `Authorization: Bearer` header
+and `/register`, `/unregister` paths are no longer used.
+
 ### Design Rationale
 
 - `urllib.request` is used instead of `requests` to avoid third-party dependencies.

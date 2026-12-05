@@ -299,3 +299,82 @@ def test_skip_event_advances_to_next_event() -> None:
     assert restored.filename == "b.py"
 
     return
+
+
+class _PlantedGadget:
+    """
+        A pickle gadget: unpickling it would call ``_record_unpickle``.
+    """
+
+    def __reduce__(self):
+        return (_record_unpickle, ("gadget ran",))
+
+
+_UNPICKLE_CALLS = []
+
+
+def _record_unpickle(message: str) -> str:
+    _UNPICKLE_CALLS.append(message)
+    return message
+
+
+def test_payload_is_json_and_never_unpickled() -> None:
+    """
+        Verify the payload is a JSON document and a planted pickle payload is
+        rejected without being unpickled (MYT-015).
+    """
+    import json
+    import pickle
+    import struct
+
+    from ccai.timetravel.pod.traceserializer import ENVELOPE_FORMAT
+
+    serializer = TraceSerializer()
+    deserializer = TraceDeserializer()
+
+    data = serializer.serialize(ReturnEvent(
+        timestamp_ns=1, thread_id=1, filename="a.py", lineno=1,
+        function_name="f", return_value=[1, "two"],
+    ))
+    header, offset = deserializer.read_header(data)
+    filename_len = header[3]
+    payload = json.loads(data[offset + filename_len:].decode("utf-8"))
+    assert payload == {"function_name": "f", "return_value": [1, "two"]}
+
+    pickled = pickle.dumps({"function_name": "f", "return_value": _PlantedGadget()})
+    planted = struct.pack(ENVELOPE_FORMAT, EventType.RETURN, 1, 1, 0, 1, len(pickled)) + pickled
+    del _UNPICKLE_CALLS[:]
+    raised = False
+    try:
+        deserializer.deserialize(planted)
+    except ValueError:
+        raised = True
+
+    assert raised
+    assert _UNPICKLE_CALLS == []
+
+    return
+
+
+def test_unpicklable_values_are_serialized_as_repr_records() -> None:
+    """
+        Verify values that neither pickle nor JSON can represent are recorded as
+        repr records instead of raising (MYT-135).
+    """
+    import threading
+
+    serializer = TraceSerializer()
+    deserializer = TraceDeserializer()
+
+    original = VariableSnapshotEvent(
+        timestamp_ns=1, thread_id=1, filename="vars.py", lineno=3,
+        local_variables={"lock": threading.Lock(), "tags": {"a"}, "count": 3},
+    )
+
+    restored, _ = deserializer.deserialize(serializer.serialize(original))
+
+    assert restored.local_variables["count"] == 3
+    assert restored.local_variables["lock"]["$type"] == "_thread.lock"
+    assert restored.local_variables["tags"]["$type"] == "builtins.set"
+
+    return

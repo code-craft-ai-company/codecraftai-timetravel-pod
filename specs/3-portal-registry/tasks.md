@@ -17,3 +17,9 @@
 - [x] 10. Test: `deactivate_all` deactivates all portals
 - [x] 11. Test: `list_portals` returns correct name/active pairs
 - [x] 12. Test: concurrent access from multiple threads does not corrupt state
+
+## Capture Id Tasks (MYT-016)
+
+- [x] Q1. Validate `capture_id`; add `session_id`; include both in `list_portals`
+- [x] Q2. Add `capturesessions.py` (`normalize_capture_id`, `CaptureSessionStore`)
+- [x] Q3. Test: `test_capturesessions.py`; path/URI capture ids refused (`remote/test_server.py`, `remote/test_mcpserver_security.py`)

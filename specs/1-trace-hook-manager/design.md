@@ -123,6 +123,26 @@ def _trace_function(self, frame, event, arg):
   `traceback.format_tb()` calls in the hot path.  The exception type and value are
   sufficient for most debugging use cases.
 
+### Dispatcher, Context Binding and Tracer Restoration
+
+```python
+POD_SOURCE_PREFIX = os.path.dirname(__file__) + os.sep
+_active_hook_manager: ContextVar[Optional["TraceHookManager"]]   # hook manager of the running context
+_thread_trace = threading.local()   # install_count, previous_trace (saved sys.gettrace())
+
+def _dispatch_trace(frame, event, arg):
+    manager = _active_hook_manager.get()
+    if manager is None: return None
+    return manager._trace_function(frame, event, arg)
+```
+
+- `install()`: remember the previously bound manager (`_previous_manager`), bind `self`; on the thread's
+  first install save `sys.gettrace()` and call `sys.settrace(_dispatch_trace)`; increment the count.
+- `uninstall()`: re-bind `_previous_manager`; decrement the count; at zero call
+  `sys.settrace(previous_trace)`.
+- `_trace_function` returns None at a `"call"` event whose `frame.f_code.co_filename` starts with
+  `POD_SOURCE_PREFIX`.
+
 ### Design Rationale
 
 - `__slots__` is used to avoid `__dict__` overhead since the manager is created per portal

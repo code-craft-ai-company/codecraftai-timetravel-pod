@@ -1,13 +1,18 @@
 """
-    Provides per-thread tracing state management for the time travel pod.
+    Provides per-thread (and per-task) tracing state management for the time travel pod.
 
     This module contains the :class:`TracingState` class which tracks whether
     a thread is currently tracing, the active recorder, portal depth, and the
     active portal name. It also provides the gateway-active flag which is a
     process-wide (not thread-local) state.
+
+    The state is held in a :class:`contextvars.ContextVar`.  Every thread starts with
+    its own context, so the state is thread-local; in addition every asyncio task runs
+    in its own copy of the context, so coroutines that run interleaved on one event
+    loop thread each see their own tracing state.
 """
 
-import threading
+import contextvars
 
 from typing import Optional
 
@@ -38,20 +43,47 @@ class TracingState:
         return
 
 
-_thread_local = threading.local()
+_tracing_state_var: contextvars.ContextVar = contextvars.ContextVar(
+    "ccai_timetravel_tracing_state", default=None
+)
 
 
 def get_tracing_state() -> TracingState:
     """
-        Return the TracingState for the current thread, creating it if needed.
+        Return the TracingState for the current thread (or asyncio task), creating it if
+        needed.
 
-        :returns: The per-thread TracingState instance.
+        :returns: The current TracingState instance.
     """
-    state = getattr(_thread_local, "tracing_state", None)
+    state = _tracing_state_var.get()
     if state is None:
         state = TracingState()
-        _thread_local.tracing_state = state
+        _tracing_state_var.set(state)
     rtnval = state
+    return rtnval
+
+
+def set_tracing_state(state: Optional[TracingState]) -> None:
+    """
+        Make a TracingState the current state of this thread (or asyncio task).
+
+        A portal that activates tracing installs a fresh state with this function and
+        restores the previous one when it exits, so the state of a task is never shared
+        with another task that was created from the same context.
+
+        :param state: The state to make current, or None to clear it.
+    """
+    _tracing_state_var.set(state)
+    return
+
+
+def peek_tracing_state() -> Optional[TracingState]:
+    """
+        Return the current TracingState without creating one.
+
+        :returns: The current TracingState, or None when none was created yet.
+    """
+    rtnval = _tracing_state_var.get()
     return rtnval
 
 

@@ -18,3 +18,8 @@
 - [x] 11. Test: modifying state on one thread does not affect another thread
 - [x] 12. Test: `reset()` restores all fields to defaults
 - [x] 13. Test: `is_gateway_active()` defaults to `False`; `set_gateway_active(True)` makes it return `True`
+
+## Per-Context State Tasks (MYT-880)
+
+- [x] X1. Store the state in a `ContextVar`; add `set_tracing_state` and `peek_tracing_state`
+- [x] X2. Test: two concurrent async portals on one loop keep separate state (`test_portal_recording.py`)

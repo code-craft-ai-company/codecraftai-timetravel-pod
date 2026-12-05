@@ -31,6 +31,12 @@ The `HeartbeatSender` shall provide `start()` and `stop()` methods for lifecycle
 ### REQ-5.4.6
 The default heartbeat interval SHALL be 30 seconds.
 
+### REQ-5.4.6 Heartbeat request (server spec S1.3)
+Each heartbeat SHALL be `POST <service_url>/api/v1/processes/heartbeat` with `Content-Type: application/json`
+and body `{"process_id": "<process_id from registration>", "credential_token": "<service credential>"}`.
+No `Authorization` header is sent. `configure_timetravel` starts the heartbeat only after a successful
+registration (F5.3), with `instance_id` set to the returned `process_id`.
+
 ## Acceptance Criteria
 
 - AC-1: After `start()`, heartbeat requests are sent at the configured interval.

@@ -7,6 +7,11 @@
 """
 
 import threading
+import uuid
+
+from typing import Optional
+
+from ccai.timetravel.pod.capturesessions import normalize_capture_id
 
 
 class PortalRegistry:
@@ -22,21 +27,35 @@ class PortalRegistry:
         self._portals: dict = {}
         return
 
-    def activate_portal(self, name: str, expression: str = None, once: bool = False, capture_id: str = None) -> None:
+    def activate_portal(self, name: str, expression: str = None, once: bool = False,
+                        capture_id: str = None, session_id: Optional[str] = None) -> None:
         """
             Activate a single portal by name.
 
             :param name: The portal name to activate.
             :param expression: Optional Python expression to dynamically determine tracing.
             :param once: If True, trace exactly once and deactivate the portal.
-            :param capture_id: Optional ID (file name) used for capture data.
+            :param capture_id: Optional opaque capture id (never a path or URI); it is
+                               resolved by the capture session or the configured stream
+                               backend.
+            :param session_id: Optional capture session id; when given the capture is
+                               written to that session's private directory (a capture
+                               id is generated when none is given).
+
+            :raises: InvalidCaptureIdError
         """
+        if capture_id is not None:
+            capture_id = normalize_capture_id(capture_id=capture_id)
+        elif session_id is not None:
+            capture_id = str(uuid.uuid4())
+
         with self._lock:
             self._portals[name] = {
                 "active": True,
                 "expression": expression,
                 "once": once,
                 "capture_id": capture_id,
+                "session_id": session_id,
             }
         return
 
@@ -50,7 +69,10 @@ class PortalRegistry:
             if name in self._portals:
                 self._portals[name]["active"] = False
             else:
-                self._portals[name] = {"active": False, "expression": None, "once": False, "capture_id": None}
+                self._portals[name] = {
+                    "active": False, "expression": None, "once": False,
+                    "capture_id": None, "session_id": None,
+                }
         return
 
     def is_portal_active(self, name: str) -> bool:
@@ -95,6 +117,7 @@ class PortalRegistry:
                     "expression": None,
                     "once": False,
                     "capture_id": None,
+                    "session_id": None,
                 }
         return
 
@@ -111,7 +134,8 @@ class PortalRegistry:
         """
             List all registered portals and their activation state.
 
-            :returns: A list of dicts with 'name', 'active', 'expression', 'once', and 'capture_id' keys.
+            :returns: A list of dicts with 'name', 'active', 'expression', 'once', 'capture_id'
+                      and 'session_id' keys.
         """
         with self._lock:
             rtnval = [
@@ -120,7 +144,8 @@ class PortalRegistry:
                     "active": info.get("active", False),
                     "expression": info.get("expression", None),
                     "once": info.get("once", False),
-                    "capture_id": info.get("capture_id", None)
+                    "capture_id": info.get("capture_id", None),
+                    "session_id": info.get("session_id", None),
                 }
                 for name, info in self._portals.items()
             ]
