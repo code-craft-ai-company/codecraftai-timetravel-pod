@@ -16,11 +16,36 @@ from ccai.timetravel.pod.gateway import TimeTravelGateway
 from ccai.timetravel.pod.traceconfiguration import TraceConfiguration
 
 
+def _create_predicate_namespace(func, signature: inspect.Signature, args: tuple, kwargs: dict):
+    """
+        Create the predicate namespace callable for one call of a decorated function.
+
+        A portal predicate on a decorated function is evaluated against the function's
+        globals and its bound arguments (defaults applied), not against the frame of
+        the decorator's wrapper.  Binding happens only when a predicate is evaluated.
+
+        :param func: The decorated function.
+        :param signature: The signature of the decorated function.
+        :param args: The positional arguments of the call.
+        :param kwargs: The keyword arguments of the call.
+
+        :returns: A callable returning (globals, locals) for predicate evaluation.
+    """
+    def predicate_namespace():
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        rtnval = (func.__globals__, dict(bound.arguments))
+        return rtnval
+
+    return predicate_namespace
+
+
 def trace_portal(name: str):
     """
         Decorator that wraps a function body in a TimeTravelPortal.
 
-        Supports both sync and async functions.
+        Supports both sync and async functions.  A predicate set on the portal is
+        evaluated against the decorated function's arguments and globals.
 
         :param name: The portal name.
 
@@ -28,17 +53,27 @@ def trace_portal(name: str):
     """
 
     def decorator(func):
+        signature = inspect.signature(func)
+
         if inspect.iscoroutinefunction(func):
             @functools.wraps(func)
             async def async_wrapper(*args, **kwargs):
-                with TimeTravelPortal(name):
+                portal = TimeTravelPortal(
+                    name,
+                    predicate_namespace=_create_predicate_namespace(func, signature, args, kwargs),
+                )
+                with portal:
                     rtnval = await func(*args, **kwargs)
                 return rtnval
             return async_wrapper
         else:
             @functools.wraps(func)
             def sync_wrapper(*args, **kwargs):
-                with TimeTravelPortal(name):
+                portal = TimeTravelPortal(
+                    name,
+                    predicate_namespace=_create_predicate_namespace(func, signature, args, kwargs),
+                )
+                with portal:
                     rtnval = func(*args, **kwargs)
                 return rtnval
             return sync_wrapper

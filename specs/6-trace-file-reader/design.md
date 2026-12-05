@@ -75,6 +75,6 @@ class TraceFileReader:
 
 - Sources are read fully into memory for simplicity. For very large trace files, a
   streaming reader could be added later as an optimization.
-- The `scan_headers` method enables efficient filtering without paying the pickle
+- The `scan_headers` method enables efficient filtering without paying the JSON
   deserialization cost.
 - Context manager support (`__enter__`/`__exit__`) follows the project's convention.

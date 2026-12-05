@@ -8,7 +8,7 @@ Highlights
 ==========
 
 - Named-portal activation model with ``TimeTravelGateway``, ``TimeTravelPortal``, and a thread-safe portal registry.
-- Trace recording engine with ``TraceHookManager`` (wrapping ``sys.settrace``), a ``TraceRecorder`` ABC, a hybrid ``struct``+``pickle`` serialization format, and a buffered writer.
+- Trace recording engine with ``TraceHookManager`` (wrapping ``sys.settrace``), a ``TraceRecorder`` ABC, a hybrid ``struct``+JSON (data-only, no pickle) serialization format, and a buffered writer.
 - Stream backends for file, TCP, and Unix-domain-socket destinations, resolved through a URI-scheme registry.
 - Remote control interface (TCP, JSON-lines) with token-based authentication, service registration, and heartbeat support.
 - Configuration-driven startup API and ``@trace_portal("name")`` convenience decorator.

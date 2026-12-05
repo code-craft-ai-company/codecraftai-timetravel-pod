@@ -20,3 +20,11 @@
 - [x] 13. Test: parent directories are created if they don't exist
 - [x] 14. Test: `close()` makes the file handle unavailable
 - [x] 15. Test: append mode appends to existing file
+
+## Hardening Tasks (MYT-252, MYT-134, MYT-016)
+
+- [x] F1. Create trace files with mode 0600 through `os.open`
+- [x] F2. Flush to the OS on every `write()`
+- [x] F3. Resolve a capture id to `<capture_id>.bin` next to the configured file (registry factory)
+- [x] F4. Test: session capture files are created 0600 (POSIX; `remote/test_mcpserver_security.py`)
+- [x] F5. Test: a capture id resolves next to the configured file (`test_portal_recording.py`)

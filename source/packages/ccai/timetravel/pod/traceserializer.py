@@ -1,13 +1,15 @@
 """
-    Provides the hybrid struct+pickle serialization format for trace events.
+    Provides the hybrid struct+JSON serialization format for trace events.
 
     This module contains the :class:`TraceSerializer` and :class:`TraceDeserializer`
     classes which convert :class:`TraceEvent` objects to and from a compact binary
-    format using ``struct`` for fixed-size envelopes and ``pickle`` protocol 5
-    for variable-size payloads.
+    format using ``struct`` for fixed-size envelopes and a data-only JSON document
+    for variable-size payloads.  The format carries no pickled objects: captured
+    values are converted to trace values (see :mod:`ccai.timetravel.pod.tracevalues`)
+    and reading a trace never reconstructs an application object.
 """
 
-import pickle
+import json
 import struct
 
 from ccai.timetravel.pod.traceevents import EventType
@@ -21,6 +23,7 @@ from ccai.timetravel.pod.traceevents import PortalEnterEvent
 from ccai.timetravel.pod.traceevents import PortalExitEvent
 from ccai.timetravel.pod.traceevents import GatewayStartEvent
 from ccai.timetravel.pod.traceevents import GatewayStopEvent
+from ccai.timetravel.pod.tracevalues import as_trace_value
 
 from typing import Optional
 
@@ -35,10 +38,16 @@ from typing import Optional
 ENVELOPE_FORMAT = "!BQQIII"
 ENVELOPE_SIZE = struct.calcsize(ENVELOPE_FORMAT)  # 29 bytes
 
+# The payload is a JSON object encoded as UTF-8.  ``ensure_ascii`` keeps the text
+# pure ASCII so that strings holding lone surrogates still encode, and
+# ``allow_nan=False`` keeps it strict RFC 8259 JSON (non-finite floats are
+# already converted to repr records by ``as_trace_value``).
+PAYLOAD_ENCODING = "utf-8"
+
 
 class TraceSerializer:
     """
-        Serializes TraceEvent objects into the hybrid struct+pickle binary format.
+        Serializes TraceEvent objects into the hybrid struct+JSON binary format.
 
         Uses a pre-compiled ``struct.Struct`` for maximum packing speed.
     """
@@ -59,7 +68,10 @@ class TraceSerializer:
         payload_data = self._extract_payload(event)
 
         if payload_data is not None:
-            payload_bytes = pickle.dumps(payload_data, protocol=5)
+            payload_text = json.dumps(
+                payload_data, ensure_ascii=True, allow_nan=False, separators=(",", ":")
+            )
+            payload_bytes = payload_text.encode(PAYLOAD_ENCODING)
         else:
             payload_bytes = b""
 
@@ -107,7 +119,11 @@ class TraceSerializer:
 
     def _extract_payload(self, event: TraceEvent) -> Optional[dict]:
         """
-            Extract the variable-length payload data for pickling.
+            Extract the variable-length payload data as a JSON-compatible dict.
+
+            Captured values (arguments, return values and local variables) are
+            converted to data-only trace values here, so encoding the payload
+            cannot fail on an object that JSON cannot represent.
 
             :param event: The trace event.
 
@@ -116,21 +132,30 @@ class TraceSerializer:
         event_type = event.event_type
 
         if event_type == EventType.CALL:
+            if event.kwargs is not None:
+                kwargs_value = {
+                    str(key): as_trace_value(value, 1) for key, value in event.kwargs.items()
+                }
+            else:
+                kwargs_value = None
             rtnval = {
                 "function_name": event.function_name,
-                "args": event.args,
-                "kwargs": event.kwargs,
+                "args": [as_trace_value(value, 1) for value in event.args],
+                "kwargs": kwargs_value,
             }
         elif event_type == EventType.RETURN:
             rtnval = {
                 "function_name": event.function_name,
-                "return_value": event.return_value,
+                "return_value": as_trace_value(event.return_value),
             }
         elif event_type == EventType.LINE:
             rtnval = None
         elif event_type == EventType.VARIABLE_SNAPSHOT:
             rtnval = {
-                "local_variables": event.local_variables,
+                "local_variables": {
+                    str(name): as_trace_value(value, 1)
+                    for name, value in event.local_variables.items()
+                },
             }
         elif event_type == EventType.EXCEPTION:
             rtnval = {
@@ -163,8 +188,11 @@ class TraceSerializer:
 
 class TraceDeserializer:
     """
-        Deserializes the hybrid struct+pickle binary format back into
+        Deserializes the hybrid struct+JSON binary format back into
         TraceEvent objects.
+
+        Payloads are parsed with ``json.loads`` only; captured values come back as
+        trace values (JSON data and repr records), never as application objects.
 
         Uses a pre-compiled ``struct.Struct`` for maximum unpacking speed.
     """
@@ -195,7 +223,8 @@ class TraceDeserializer:
 
         payload_data = None
         if payload_len > 0:
-            payload_data = pickle.loads(data[offset:offset + payload_len])
+            payload_text = data[offset:offset + payload_len].decode(PAYLOAD_ENCODING)
+            payload_data = json.loads(payload_text)
         offset += payload_len
 
         event = self._reconstruct_event(
@@ -254,7 +283,7 @@ class TraceDeserializer:
                 filename=filename,
                 lineno=lineno,
                 function_name=payload_data["function_name"],
-                args=payload_data["args"],
+                args=tuple(payload_data["args"]),
                 kwargs=payload_data["kwargs"],
             )
         elif event_type == EventType.RETURN:

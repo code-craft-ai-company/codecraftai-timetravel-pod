@@ -12,6 +12,8 @@ from typing import Optional
 
 DEFAULT_MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MB
 
+TRACE_FILE_MODE = 0o600
+
 
 class FileStreamBackend:
     """
@@ -55,13 +57,21 @@ class FileStreamBackend:
         """
             Open the file for writing.
 
+            A file created by the backend is private to the user that runs the traced
+            application (mode 0600), because traces hold return values and local
+            variables.  The mode of an existing file is not changed.
+
             :param file_path: The file path to open.
         """
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0)
         if self._append:
+            flags |= os.O_APPEND
             mode = "ab"
         else:
+            flags |= os.O_TRUNC
             mode = "wb"
-        self._file = open(file_path, mode)
+        file_descriptor = os.open(file_path, flags, TRACE_FILE_MODE)
+        self._file = os.fdopen(file_descriptor, mode)
         self._bytes_written = 0
         return
 
@@ -80,9 +90,13 @@ class FileStreamBackend:
         """
             Write data to the file, rotating if the size limit is exceeded.
 
+            The data is handed to the operating system before this returns, so a
+            capture is readable as soon as its buffered trace writer is flushed.
+
             :param data: The bytes to write.
         """
         self._file.write(data)
+        self._file.flush()
         self._bytes_written += len(data)
         if self._max_file_size is not None and self._bytes_written >= self._max_file_size:
             self._rotate()

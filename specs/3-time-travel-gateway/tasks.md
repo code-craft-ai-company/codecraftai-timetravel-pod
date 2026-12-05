@@ -19,3 +19,9 @@
 - [x] 12. Test: exceptions inside the gateway propagate after cleanup
 - [x] 13. Test: registered recorders are flushed and closed on gateway exit
 - [x] 14. Test: `GatewayStartEvent` has `timestamp_ns=0`
+
+## Recorder Lifecycle Tasks (MYT-134, MYT-136 pod side)
+
+- [x] G1. Add `acquire_recorder` / `release_recorder` with a lock
+- [x] G2. Add `update_configuration`
+- [x] G3. Test: capture flushed at each portal exit, not truncated, one recorder held (`test_portal_recording.py`)

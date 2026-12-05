@@ -141,6 +141,38 @@ def _handle_activate_portal(self, params: dict) -> dict:
 # ... similar handlers for deactivate, get_config, update_config
 ```
 
+### Command Reference (wire contract)
+
+Every request carries `"token"`: the remote credential (F5.2). When the pod registered with a time travel
+server (F5.3), that credential is the `instance_credential` sent at registration.
+
+| Command | `params` | `data` of an ok reply |
+|---|---|---|
+| `list_portals` | `{}` | `{"portals": [{"name", "active", "expression", "once", "capture_id", "session_id"}, ...]}` |
+| `activate_portal` | `{"name", "expression"?, "once"?, "capture_id"?}` | `{"activated": "<name>"}` |
+| `deactivate_portal` | `{"name"}` | `{"deactivated": "<name>"}` |
+| `get_configuration` | `{}` | `{"configuration": {"trace_calls", "trace_lines", "trace_variables", "record_inner_portals"}}` |
+| `update_configuration` | subset of the four boolean fields | `{"configuration": {...}}` (the new configuration) |
+
+Errors are `{"status": "error", "message": "<reason>"}`. Examples:
+
+```json
+{"command": "update_configuration", "token": "...", "params": {"trace_lines": true}}
+{"status": "ok", "data": {"configuration": {"trace_calls": true, "trace_lines": true, "trace_variables": false, "record_inner_portals": false}}}
+
+{"command": "activate_portal", "token": "...", "params": {"name": "checkout", "capture_id": "6f1c2a90-session"}}
+{"status": "ok", "data": {"activated": "checkout"}}
+```
+
+```python
+CLIENT_TIMEOUT = 5.0                 # seconds to receive the request line
+MAX_REQUEST_SIZE = 64 * 1024         # bytes per request line
+CONFIGURATION_FIELDS = ("trace_calls", "trace_lines", "trace_variables", "record_inner_portals")
+```
+
+The accept loop starts one daemon thread per accepted client (`_handle_client`), so a slow or idle client
+cannot block the listener.
+
 ### Design Rationale
 
 - The server uses `socket.timeout` (1 second) to periodically check the `_running` flag

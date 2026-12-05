@@ -5,35 +5,43 @@
     serialized trace data over a Unix domain socket with reconnection support.
 """
 
-import logging
 import os
 import socket
 import sys
-import time
 
 from typing import Optional
 
 from ccai.errors.exceptions import ConfigurationError
 
+from ccai.timetravel.pod.backends.handshake import StreamIdentity
+from ccai.timetravel.pod.backends.socketbackend import SocketStreamBackend
+from ccai.timetravel.pod.backends.socketbackend import DEFAULT_CONNECT_TIMEOUT
+from ccai.timetravel.pod.backends.socketbackend import DEFAULT_MAX_RETRIES
+from ccai.timetravel.pod.backends.socketbackend import DEFAULT_RETRY_BACKOFF
 
-logger = logging.getLogger(__name__)
 
-DEFAULT_CONNECT_TIMEOUT = 5.0
-DEFAULT_MAX_RETRIES = 3
-DEFAULT_RETRY_BACKOFF = 0.5
+__all__ = [
+    "UnixStreamBackend",
+    "DEFAULT_CONNECT_TIMEOUT",
+    "DEFAULT_MAX_RETRIES",
+    "DEFAULT_RETRY_BACKOFF",
+]
 
 
-class UnixStreamBackend:
+class UnixStreamBackend(SocketStreamBackend):
     """
         Stream backend that sends trace data over a Unix domain socket.
 
-        Supports automatic reconnection with exponential backoff on failure.
+        Supports the stream handshake and automatic reconnection with exponential
+        backoff on failure.
     """
 
     def __init__(self, socket_path: str,
                  connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
                  max_retries: int = DEFAULT_MAX_RETRIES,
-                 retry_backoff: float = DEFAULT_RETRY_BACKOFF) -> None:
+                 retry_backoff: float = DEFAULT_RETRY_BACKOFF, *,
+                 identity: Optional[StreamIdentity] = None,
+                 capture_id: Optional[str] = None) -> None:
         """
             Create a UnixStreamBackend.
 
@@ -41,12 +49,15 @@ class UnixStreamBackend:
             :param connect_timeout: Connection timeout in seconds.
             :param max_retries: Maximum number of reconnection attempts.
             :param retry_backoff: Initial backoff in seconds (doubles each retry).
+            :param identity: Optional stream identity; when given, every connection
+                             starts with the stream handshake.
+            :param capture_id: Optional capture id sent as the handshake ``session_id``.
         """
+        super().__init__(
+            connect_timeout=connect_timeout, max_retries=max_retries,
+            retry_backoff=retry_backoff, identity=identity, capture_id=capture_id,
+        )
         self._socket_path = socket_path
-        self._connect_timeout = connect_timeout
-        self._max_retries = max_retries
-        self._retry_backoff = retry_backoff
-        self._socket: Optional[socket.socket] = None
 
         # Unix domain sockets are only available where the 'socket' module exposes
         # 'AF_UNIX'.  Check this here, at the point of use, so that a 'unix://'
@@ -66,81 +77,29 @@ class UnixStreamBackend:
         self._connect()
         return
 
-    def _connect(self) -> None:
+    def _open_socket(self) -> socket.socket:
         """
-            Establish a Unix domain socket connection.
+            Create a Unix domain socket connected to the socket path.
+
+            :returns: The connected socket.
         """
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(self._connect_timeout)
-        sock.connect(self._socket_path)
-        self._socket = sock
-        return
-
-    def _reconnect(self) -> bool:
-        """
-            Attempt to reconnect with exponential backoff.
-
-            :returns: True if reconnection succeeded, False otherwise.
-        """
-        backoff = self._retry_backoff
-        for attempt in range(self._max_retries):
-            try:
-                self._close_socket()
-                self._connect()
-                rtnval = True
-                return rtnval
-            except OSError:
-                logger.warning(
-                    "Unix socket reconnect attempt %d/%d failed",
-                    attempt + 1, self._max_retries
-                )
-                time.sleep(backoff)
-                backoff *= 2
-
-        rtnval = False
+        connected = False
+        try:
+            sock.connect(self._socket_path)
+            connected = True
+        finally:
+            if not connected:
+                sock.close()
+        rtnval = sock
         return rtnval
 
-    def write(self, data: bytes) -> None:
+    def _describe_endpoint(self) -> str:
         """
-            Send data over the Unix domain socket.
+            Describe the remote endpoint for log messages.
 
-            On failure, attempts reconnection. If reconnection fails, the data
-            is dropped and an error is logged.
-
-            :param data: The bytes to send.
+            :returns: The socket path.
         """
-        try:
-            self._socket.sendall(data)
-        except OSError:
-            if not self._reconnect():
-                logger.error(
-                    "Failed to reconnect to %s, dropping trace data",
-                    self._socket_path
-                )
-                return
-            try:
-                self._socket.sendall(data)
-            except OSError:
-                logger.error("Write failed after reconnect, dropping trace data")
-        return
-
-    def _close_socket(self) -> None:
-        """
-            Close the socket if open.
-        """
-        if self._socket is not None:
-            try:
-                self._socket.close()
-            except OSError:
-                # Best-effort close; the socket is discarded either way and a failure to close it
-                # must not prevent the backend from reconnecting or shutting down.
-                pass
-            self._socket = None
-        return
-
-    def close(self) -> None:
-        """
-            Close the Unix domain socket connection.
-        """
-        self._close_socket()
-        return
+        rtnval = self._socket_path
+        return rtnval

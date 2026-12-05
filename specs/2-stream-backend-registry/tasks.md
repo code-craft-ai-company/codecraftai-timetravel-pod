@@ -17,3 +17,10 @@
 - [x] 10. Test: unknown scheme raises `ValueError`
 - [x] 11. Test: custom factory registration works via `register()`
 - [x] 12. Test: `create_default_registry()` has all three built-in schemes
+
+## Wire Contract Tasks (MYT-016, MYT-519)
+
+- [x] R1. Add `validate_uri` (used by `configure_timetravel`, which no longer opens the backend)
+- [x] R2. Add the keyword-only `capture_id` to `create_backend` and the built-in factories
+- [x] R3. Pass the stream identity in the tcp/unix factories
+- [x] R4. Test: registry-created tcp backend sends identity and capture id (`backends/test_handshake.py`)

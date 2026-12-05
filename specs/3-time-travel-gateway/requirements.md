@@ -45,6 +45,17 @@ with explicit `__enter__` and `__exit__` methods.
 IF an exception occurs within the gateway scope, THE gateway SHALL still perform cleanup (flush,
 close, stop clock) before re-raising the exception.
 
+### REQ-3.1.8 Shared recorders (MYT-134)
+The gateway SHALL provide `acquire_recorder(*, destination, factory, transient)` and
+`release_recorder(*, recorder)`. All portal passes writing to the same destination SHALL share one recorder
+(created once by `factory`), so repeated passes neither truncate the capture nor accumulate open recorders.
+`release_recorder` SHALL flush the recorder; a transient recorder (a capture-session file) SHALL be closed
+and forgotten when its last user releases it. Recorder bookkeeping SHALL be protected by a lock.
+
+### REQ-3.1.9 Runtime configuration update (F5.1)
+The gateway SHALL provide `update_configuration(configuration)`, which replaces its `TraceConfiguration`.
+Portal passes that start afterwards use the new configuration.
+
 ## Acceptance Criteria
 
 - AC-1: Entering the gateway starts the clock and sets the gateway-active flag.

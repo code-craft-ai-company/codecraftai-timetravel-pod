@@ -5,6 +5,7 @@
 """
 
 import json
+import os
 import threading
 import unittest
 import uuid
@@ -28,10 +29,10 @@ class MockServiceHandler(BaseHTTPRequestHandler):
             "payload": payload,
             "authorization": self.headers.get("Authorization"),
         })
-        self.send_response(200)
+        self.send_response(201 if self.path == "/api/v1/processes/register" else 200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(b'{"status": "ok"}')
+        self.wfile.write(b'{"process_id": "proc-1", "status": "registered"}')
         return
 
     def log_message(self, format, *args):
@@ -60,7 +61,8 @@ class TestServiceRegistration(unittest.TestCase):
 
     def test_register_sends_correct_payload(self):
         """
-            Verify register() sends correct payload to /register endpoint.
+            Verify register() sends the server spec S1.1 payload to
+            /api/v1/processes/register and keeps the returned process_id.
         """
         reg = ServiceRegistration(
             service_url=f"http://127.0.0.1:{self._port}",
@@ -77,17 +79,20 @@ class TestServiceRegistration(unittest.TestCase):
         self.assertEqual(len(self._server.received_requests), 1)
 
         req = self._server.received_requests[0]
-        self.assertEqual(req["path"], "/register")
-        self.assertEqual(req["payload"]["remote_host"], "192.168.1.10")
-        self.assertEqual(req["payload"]["remote_port"], 9876)
+        self.assertEqual(req["path"], "/api/v1/processes/register")
+        self.assertEqual(req["payload"]["credential_token"], "svc_token")
+        self.assertEqual(req["payload"]["pid"], os.getpid())
+        self.assertEqual(req["payload"]["remote_control_address"], "192.168.1.10:9876")
         self.assertEqual(req["payload"]["instance_credential"], "inst_cred")
-        self.assertEqual(req["authorization"], "Bearer svc_token")
+        self.assertIsNone(req["authorization"])
+        self.assertEqual(reg.process_id, "proc-1")
 
         return
 
     def test_unregister_sends_correct_payload(self):
         """
-            Verify unregister() sends correct payload to /unregister endpoint.
+            Verify unregister() sends the server spec S1.2 payload to
+            /api/v1/processes/unregister.
         """
         reg = ServiceRegistration(
             service_url=f"http://127.0.0.1:{self._port}",
@@ -104,8 +109,8 @@ class TestServiceRegistration(unittest.TestCase):
         self.assertEqual(len(self._server.received_requests), 2)
 
         req = self._server.received_requests[1]
-        self.assertEqual(req["path"], "/unregister")
-        self.assertEqual(req["payload"]["instance_id"], reg.instance_id)
+        self.assertEqual(req["path"], "/api/v1/processes/unregister")
+        self.assertEqual(req["payload"]["process_id"], "proc-1")
 
         return
 

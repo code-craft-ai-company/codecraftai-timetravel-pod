@@ -37,6 +37,14 @@ All `PortalRegistry` methods SHALL be thread-safe, using a lock for concurrent a
 ### REQ-3.3.6
 The system shall provide a module-level singleton registry accessible via `get_portal_registry()`.
 
+### REQ-3.3.7 Capture ids (MYT-016, decision D28)
+`activate_portal(name, expression=None, once=False, capture_id=None, session_id=None)` SHALL validate a given
+`capture_id`: an opaque id matching `^[A-Za-z0-9_-]{1,64}$` (a trailing `.bin` is removed); anything else
+(paths, `..`, URIs, empty) raises `InvalidCaptureIdError` (a `ValueError`) and the portal is not activated.
+WHEN a `session_id` is given without a `capture_id`, a `uuid4` string SHALL be generated as capture id.
+`session_id` is an MCP capture-session id (F5.2) and is only resolved through the capture session store.
+Every entry and every `list_portals()` item SHALL include `capture_id` and `session_id`.
+
 ## Acceptance Criteria
 
 - AC-1: `activate_portal("x")` followed by `is_portal_active("x")` returns `True`.

@@ -79,6 +79,40 @@ class TcpStreamBackend:
         self._close_socket()
 ```
 
+### Stream Handshake and Shared Socket Logic
+
+The connection, handshake and reconnection logic is shared with the Unix socket backend through
+`SocketStreamBackend` (`source/packages/ccai/timetravel/pod/backends/socketbackend.py`); the handshake is
+in `source/packages/ccai/timetravel/pod/backends/handshake.py`.
+
+```python
+class TcpStreamBackend(SocketStreamBackend):
+    def __init__(self, host: str, port: int, connect_timeout=DEFAULT_CONNECT_TIMEOUT,
+                 max_retries=DEFAULT_MAX_RETRIES, retry_backoff=DEFAULT_RETRY_BACKOFF,
+                 *, identity: Optional[StreamIdentity] = None,
+                 capture_id: Optional[str] = None) -> None: ...
+```
+
+Exchange on every (re)connection when `identity` is not None:
+
+```
+pod    -> server: {"token":"<service credential>","process_id":"<process id>","session_id":"<capture id>"|null}\n
+server -> pod:    {"status":"ok"}\n                              (stream accepted)
+             or:  {"status":"error","message":"<reason>"}\n     (then the server closes)
+pod    -> server: F1.3 event records ... (no control frames; the pod closes to end the stream)
+```
+
+- `HANDSHAKE_MAX_REPLY_SIZE = 4096` bytes; anything else than `{"status": "ok"}` raises
+  `StreamHandshakeError(ConnectionError)`, which the reconnect loop treats like any connection failure.
+- The first connection is made in `__init__`; a failure there (including `StreamHandshakeError`) raises to
+  the code that creates the backend (`TimeTravelPortal.__enter__`, F3.2), so a rejected credential is
+  visible at once. Later failures go through the reconnect-or-drop path and never raise.
+- `_connect()` closes the new socket if the handshake does not complete.
+- `write()` treats `self._socket is None` (left by a failed reconnect) as a failed send: it reconnects or
+  drops the data (MYT-133).
+- The `session_id` is the portal's capture id: the server files the stream under that id (F3.3, F5.1
+  `activate_portal`).
+
 ### Design Rationale
 
 - `socket.sendall()` is used to ensure complete writes — it handles partial sends internally.

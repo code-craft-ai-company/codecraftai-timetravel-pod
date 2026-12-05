@@ -38,6 +38,19 @@ WHEN `close()` is called, THE `FileStreamBackend` SHALL flush and close the unde
 ### REQ-2.1.6
 The `FileStreamBackend` shall create parent directories if they do not exist.
 
+### REQ-2.1.7
+A trace file created by the backend SHALL be created with mode 0600 (owner read/write only), because traces
+hold argument values and local variables. The mode of an existing file is not changed. (On Windows the mode
+argument only controls the read-only flag.)
+
+### REQ-2.1.8
+`write()` SHALL hand the data to the operating system before it returns (flush), so a capture is readable as
+soon as the portal's buffered trace writer has been flushed (F3.2, MYT-134).
+
+### REQ-2.1.9
+WHEN a `file://<path>` backend is created with a capture id (F2.4), the capture SHALL be written to
+`<capture_id>.bin` in the directory of `<path>`; the capture id is never used as a path itself.
+
 ## Acceptance Criteria
 
 - AC-1: Writing data creates a file at the specified path.

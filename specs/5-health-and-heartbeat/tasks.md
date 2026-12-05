@@ -14,3 +14,8 @@
 - [x] 7. Test: `stop()` terminates the heartbeat thread
 - [x] 8. Test: failed heartbeat does not crash, logs a warning
 - [x] 9. Test: heartbeat payload contains instance_id and timestamp
+
+## Wire Contract Tasks (server spec S1.3, MYT-653)
+
+- [x] B1. Send `{"process_id", "credential_token"}` to `/api/v1/processes/heartbeat`
+- [x] B2. Test: heartbeat path and payload (`remote/test_heartbeat.py`)

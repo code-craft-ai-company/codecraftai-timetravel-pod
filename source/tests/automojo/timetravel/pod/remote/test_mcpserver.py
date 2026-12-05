@@ -25,6 +25,9 @@ class TestMcpServerTools(unittest.IsolatedAsyncioTestCase):
 
     async def _call_tool(self, name: str, arguments: dict):
         import mcp.types as types
+        # Every tool call must carry the server's auth token.
+        arguments = dict(arguments)
+        arguments["auth_token"] = self._server.auth_token
         handler = self._server._server.request_handlers[types.CallToolRequest]
         req = types.CallToolRequest(
             method="tools/call",

@@ -15,3 +15,8 @@
 - [x] 8. Test: `@trace_portal("x")` on an async function works correctly
 - [x] 9. Test: `create_gateway()` returns a `TimeTravelGateway` with correct defaults
 - [x] 10. Test: `create_gateway()` with custom parameters creates correct configuration
+
+## Predicate Namespace Tasks (MYT-520)
+
+- [x] N1. Compute `inspect.signature` once per decorated function; pass a lazy `predicate_namespace` to the portal
+- [x] N2. Test: predicate on a parameter matches the call's arguments, defaults included (`test_portal_recording.py`)

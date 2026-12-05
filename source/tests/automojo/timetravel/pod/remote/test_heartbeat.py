@@ -117,7 +117,8 @@ class TestHeartbeatSender(unittest.TestCase):
 
     def test_heartbeat_payload_contains_required_fields(self):
         """
-            Verify heartbeat payload contains instance_id and timestamp.
+            Verify the heartbeat follows server spec S1.3: path
+            /api/v1/processes/heartbeat and payload {process_id, credential_token}.
         """
         sender = HeartbeatSender(
             service_url=f"http://127.0.0.1:{self._port}",
@@ -133,10 +134,9 @@ class TestHeartbeatSender(unittest.TestCase):
         self.assertGreater(len(self._server.received_heartbeats), 0)
 
         hb = self._server.received_heartbeats[0]
-        self.assertEqual(hb["path"], "/heartbeat")
-        self.assertEqual(hb["payload"]["instance_id"], "my-instance-123")
-        self.assertIn("timestamp", hb["payload"])
-        self.assertEqual(hb["authorization"], "Bearer hb_token")
+        self.assertEqual(hb["path"], "/api/v1/processes/heartbeat")
+        self.assertEqual(hb["payload"], {"process_id": "my-instance-123", "credential_token": "hb_token"})
+        self.assertIsNone(hb["authorization"])
 
         return
 

@@ -28,6 +28,21 @@ IF an unknown URI scheme is provided, THEN THE `create_backend` function SHALL r
 ### REQ-2.4.5
 The registry SHALL support registration of custom backend factories via `register(scheme, factory)`.
 
+### REQ-2.4.6
+The registry SHALL provide `validate_uri(uri)`, which checks that the URI's scheme is registered and raises
+`ValueError` otherwise, without creating (opening, truncating or connecting) a backend.
+
+### REQ-2.4.7
+`create_backend(uri, *, capture_id=None)` SHALL accept an optional opaque capture id. The capture id SHALL
+match `^[A-Za-z0-9_-]{1,64}$` (a trailing `.bin` is accepted and removed); otherwise `InvalidCaptureIdError`
+(a `ValueError`) is raised. It is passed to the factory as the `capture_id` keyword only when given, and is
+resolved by the backend: `file://` writes `<capture_id>.bin` next to the configured file; `tcp://` and
+`unix://` send it as the handshake `session_id` (F2.2/F2.3). A capture id is never a URI or a path.
+
+### REQ-2.4.8
+The `tcp://` and `unix://` factories SHALL pass the process-wide stream identity
+(`get_stream_identity()`, F2.2) to the backend.
+
 ## Acceptance Criteria
 
 - AC-1: `create_backend("file:///tmp/trace.bin")` returns a `FileStreamBackend` instance.

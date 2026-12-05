@@ -28,13 +28,15 @@ class UnsafeExpressionError(ValueError):
 # names, non-dunder attribute reads and literal containers.  Notably absent
 # are ast.Call, ast.Subscript, ast.Lambda, comprehensions and ast.Starred,
 # none of which are needed to express a predicate and each of which can be
-# turned into code execution.
+# turned into code execution.  ast.Pow is absent as well: an exponentiation
+# such as '9**9**9**9' never finishes and would hang every thread that enters
+# the portal.
 _ALLOWED_NODE_TYPES = (
     ast.Expression,
     ast.BoolOp, ast.And, ast.Or,
     ast.UnaryOp, ast.Not, ast.UAdd, ast.USub, ast.Invert,
     ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv,
-    ast.Mod, ast.Pow,
+    ast.Mod,
     ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
     ast.Is, ast.IsNot, ast.In, ast.NotIn,
     ast.Name, ast.Load,
@@ -44,6 +46,9 @@ _ALLOWED_NODE_TYPES = (
 )
 
 _DUNDER_PREFIX = "__"
+
+# The longest predicate accepted, in characters.
+PREDICATE_MAX_LENGTH = 1024
 
 
 def validate_expression(*, expression: str) -> ast.Expression:
@@ -55,6 +60,19 @@ def validate_expression(*, expression: str) -> ast.Expression:
         :returns: The validated ``ast.Expression`` ready to compile.
         :raises: UnsafeExpressionError
     """
+    if not isinstance(expression, str):
+        err_msg_lines = ["Portal predicate must be a string."]
+        err_msg_lines.append("EXPRESSION: {!r}".format(expression))
+        err_msg = "\n".join(err_msg_lines)
+        raise UnsafeExpressionError(err_msg)
+
+    if len(expression) > PREDICATE_MAX_LENGTH:
+        err_msg_lines = ["Portal predicate is longer than the maximum length."]
+        err_msg_lines.append("LENGTH: {}".format(len(expression)))
+        err_msg_lines.append("MAX_LENGTH: {}".format(PREDICATE_MAX_LENGTH))
+        err_msg = "\n".join(err_msg_lines)
+        raise UnsafeExpressionError(err_msg)
+
     try:
         tree = ast.parse(expression, mode="eval")
     except SyntaxError as xcpt:
@@ -107,8 +125,10 @@ def evaluate_predicate(*, expression: str,
         The expression is evaluated with an empty ``__builtins__`` so that,
         even though it may read names from the traced frame, it cannot reach
         any builtin callable.  Combined with the no-call / no-dunder grammar
-        enforced by :func:`validate_expression`, evaluation cannot execute
-        code or mutate state.
+        enforced by :func:`validate_expression`, evaluation cannot call
+        builtins or reach dunder attributes.  Attribute reads and operators
+        still run the properties and operator methods of the application
+        objects they are applied to.
 
         :param expression: The predicate expression source.
         :param global_ns: The frame globals to resolve names against.

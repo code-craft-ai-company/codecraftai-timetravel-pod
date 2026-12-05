@@ -35,6 +35,24 @@ The `TimeTravelConfig` shall be serializable to and from a dictionary for config
 WHEN no backend URI is specified, THE system SHALL default to no output (tracing is armed but produces
 no data until a backend is configured at runtime via the remote).
 
+### REQ-4.1.8 (MYT-518)
+`TimeTravelConfig.from_dict` SHALL read `remote_credential`, `service_url` and `service_credential` in
+addition to the other fields.
+
+### REQ-4.1.9 (MYT-519)
+`configure_timetravel` SHALL validate `backend_uri` with `validate_uri` (F2.4) and SHALL NOT create the
+backend, so an existing trace file is not truncated at startup.
+
+### REQ-4.1.10 Registration wiring (MYT-653)
+WHEN `service_url` is set, `configure_timetravel` SHALL raise `ConfigurationError` unless `service_credential`
+is set and `remote_enabled` is true; it SHALL generate the remote credential when none is configured, start
+the remote control server, register (F5.3), and on success set the stream identity and start the heartbeat
+(F5.4). The returned dict holds `"registration"` and, after a successful registration, `"heartbeat"`.
+
+### REQ-4.1.11 (MYT-017)
+The MCP server SHALL always run with a token (F5.2 REQ-5.2.5); when `mcp_auth_token` is not configured, the
+generated token is available as `servers["mcp"].auth_token`.
+
 ## Acceptance Criteria
 
 - AC-1: Calling `configure_timetravel` with portal names activates them in the registry.

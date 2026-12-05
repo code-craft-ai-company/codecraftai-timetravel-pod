@@ -42,6 +42,8 @@ class TimeTravelGateway:
         self._backend_uri = backend_uri
         self._clock = get_trace_clock()
         self._active_recorders: list = []
+        self._recorder_lock = threading.Lock()
+        self._shared_recorders: dict = {}
         return
 
     def __enter__(self):
@@ -86,10 +88,13 @@ class TimeTravelGateway:
             self._broadcast_event(stop_event)
 
             # Flush and close all active recorders
-            for recorder in self._active_recorders:
+            with self._recorder_lock:
+                recorders = list(self._active_recorders)
+                self._active_recorders.clear()
+                self._shared_recorders.clear()
+            for recorder in recorders:
                 recorder.flush()
                 recorder.close()
-            self._active_recorders.clear()
         finally:
             # Always stop the clock and clear the gateway flag
             self._clock.stop()
@@ -116,13 +121,93 @@ class TimeTravelGateway:
         rtnval = self._backend_uri
         return rtnval
 
+    def update_configuration(self, configuration: TraceConfiguration) -> None:
+        """
+            Replace the trace configuration of this gateway.
+
+            Portals that activate tracing after the update use the new configuration;
+            a portal that is already tracing keeps the configuration it started with.
+
+            :param configuration: The new trace configuration.
+        """
+        self._configuration = configuration
+        return
+
     def register_recorder(self, recorder) -> None:
         """
             Register an active recorder for cleanup on gateway exit.
 
             :param recorder: A recorder implementing record/flush/close.
         """
-        self._active_recorders.append(recorder)
+        with self._recorder_lock:
+            self._active_recorders.append(recorder)
+        return
+
+    def unregister_recorder(self, recorder) -> None:
+        """
+            Remove a recorder from the gateway without flushing or closing it.
+
+            :param recorder: A recorder previously passed to :meth:`register_recorder`.
+        """
+        with self._recorder_lock:
+            if recorder in self._active_recorders:
+                self._active_recorders.remove(recorder)
+        return
+
+    def acquire_recorder(self, *, destination: str, factory, transient: bool):
+        """
+            Return the shared recorder for a capture destination, creating it on first use.
+
+            Every portal pass that writes to the same destination shares one recorder,
+            so repeated passes neither reopen (and truncate) the destination nor
+            accumulate recorders.  Each call must be paired with :meth:`release_recorder`.
+
+            :param destination: A key naming the capture destination.
+            :param factory: A callable that creates the recorder for the destination.
+            :param transient: If True the recorder is closed and unregistered when its
+                              last user releases it; otherwise it stays open until the
+                              gateway exits.
+
+            :returns: The recorder for the destination.
+        """
+        with self._recorder_lock:
+            entry = self._shared_recorders.get(destination)
+            if entry is None:
+                recorder = factory()
+                entry = {"recorder": recorder, "users": 0, "transient": transient}
+                self._shared_recorders[destination] = entry
+                self._active_recorders.append(recorder)
+            entry["users"] += 1
+            rtnval = entry["recorder"]
+        return rtnval
+
+    def release_recorder(self, *, recorder) -> None:
+        """
+            Release a recorder obtained from :meth:`acquire_recorder`.
+
+            The recorder is flushed so the capture is complete when the portal exits.  A
+            transient recorder is closed and unregistered when its last user releases it.
+
+            :param recorder: The recorder to release.
+        """
+        with self._recorder_lock:
+            destination = None
+            entry = None
+            for key, candidate in self._shared_recorders.items():
+                if candidate["recorder"] is recorder:
+                    destination = key
+                    entry = candidate
+                    break
+
+            recorder.flush()
+
+            if entry is not None:
+                entry["users"] -= 1
+                if entry["users"] <= 0 and entry["transient"]:
+                    del self._shared_recorders[destination]
+                    if recorder in self._active_recorders:
+                        self._active_recorders.remove(recorder)
+                    recorder.close()
         return
 
     def _broadcast_event(self, event) -> None:
@@ -131,7 +216,9 @@ class TimeTravelGateway:
 
             :param event: The trace event to broadcast.
         """
-        for recorder in self._active_recorders:
+        with self._recorder_lock:
+            recorders = list(self._active_recorders)
+        for recorder in recorders:
             recorder.record(event)
         return
 

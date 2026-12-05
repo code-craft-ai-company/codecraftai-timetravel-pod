@@ -50,7 +50,7 @@ Features are organized into layers where each layer builds on the one below it.
 ### Layer 1 — Trace Recording Engine
 - **F1.1 — Trace Hook Manager**: Wrapper around `sys.settrace` that installs/uninstalls a trace function on the current thread, dispatching `call`, `return`, `line`, and `exception` events according to the active `TraceConfiguration`.
 - **F1.2 — Trace Recorder Interface (ABC)**: Abstract base class with `record(event)`, `flush()`, and `close()` methods.
-- **F1.3 — Hybrid Serialization Format (struct + pickle)**: Zero-dependency two-part serialization: `struct` event envelopes (event type, timestamp, thread ID, filename, line number, payload length) followed by `pickle` protocol 5 payloads (arguments, return values, variable snapshots). Enables fast scanning and full Python object fidelity.
+- **F1.3 — Hybrid Serialization Format (struct + JSON)**: Zero-dependency serialization: `struct` event envelopes (event type, timestamp, thread ID, filename, line number, payload length) followed by the filename and a UTF-8 JSON payload (arguments, return values, variable snapshots as data-only trace values; objects JSON cannot hold become `{"$type", "$repr"}` records). No pickle anywhere: reading a trace never runs code. Enables fast scanning.
 - **F1.4 — Buffered Writer**: Batches serialized events in a memory buffer and flushes to the underlying stream in chunks.
 
 ### Layer 2 — Stream Backends

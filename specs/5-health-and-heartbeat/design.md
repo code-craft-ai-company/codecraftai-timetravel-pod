@@ -72,6 +72,16 @@ class HeartbeatSender:
             logger.warning("Heartbeat failed: %s", exc)
 ```
 
+### Wire Contract (server spec S1.3)
+
+```python
+HEARTBEAT_PATH = "/api/v1/processes/heartbeat"
+payload = {"process_id": self._instance_id, "credential_token": self._service_credential}
+```
+
+The `instance_id` constructor argument carries the server-assigned `process_id`; the earlier `/heartbeat`
+path, `timestamp` member and `Authorization` header are no longer sent.
+
 ### Design Rationale
 
 - `threading.Event.wait(timeout)` is used instead of `time.sleep` so that `stop()` can
